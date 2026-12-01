@@ -208,6 +208,12 @@ The Business secretary receives none of these personal calendar records. The
 Google worker uses server Policy Engine checks for local import writes and each
 external read; no Google event write tool exists.
 
+With Calendar enabled, ask «Найди свободные 30 минут завтра с 9 до 18».
+`find_free_time` returns free intervals within that window. Aelys can then
+suggest a start and end time in the owner's time zone. Intervals contain no
+event titles. Imported Google events marked free can overlap a suggested slot.
+Older imports count as busy until a sync supplies their availability.
+
 Owner-approved Business media viewing follow-up: received photo/voice/audio
 metadata is encrypted and exposed only through the owner Messages preview path.
 It grants no model permissions and is not a provider attachment or transcription
