@@ -59,6 +59,9 @@ async def approve_action(db: AsyncSession, owner_id: str, action_id: str) -> AIA
         run = await db.get_one(AIRun, action.run_id)
         if run.prompt_message_id:
             register_owner_trigger(registry, db, owner_id, run.prompt_message_id)
+    from .trigger_management import PAUSE, register_pause
+    if action.tool == PAUSE and action.source_kind is None and action.message_id:
+        register_pause(registry, db, owner_id, approval=True)
     call = ToolCall(action.tool, action.arguments_json or {}, action.id)
     project_id = (action.arguments_json or {}).get('project_id')
     try:

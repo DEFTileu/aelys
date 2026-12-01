@@ -48,6 +48,7 @@ from app.ai.owner_time import alarm_request
 from app.ai.owner_trigger_tools import SCOPE as TRIGGER_SCOPE
 from app.ai.owner_trigger_tools import owner_trigger_request, register_owner_trigger
 from app.ai.router import supports_tool_calling
+from app.ai.trigger_management import management_request, register_management
 from app.ai.turn import run_tool_turn
 from app.ai.usage import UsageRecord
 from app.core import db as database
@@ -297,10 +298,13 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             sources = _sources(conversation)
             scopes = frozenset() if file_turn else owner_scopes(trusted_text, quoted=bool(job.quote), sources=sources)
             trigger_seed = None if file_turn or job.quote else owner_trigger_request(trusted_text, owner_timezone(item.timezone), at=job.owner_message_at, telegram=True)
+            management = None if file_turn or job.quote else management_request(trusted_text)
+            if management:
+                scopes = frozenset({management.scope})
             if trigger_seed:
                 scopes |= {TRIGGER_SCOPE}
             required_sources = scopes & sources
-            if not file_turn and 'chat_history.read' in sources:
+            if not management and not file_turn and 'chat_history.read' in sources:
                 scopes |= {HISTORY_SCOPE}
                 required_sources |= {'chat_history.read'}
             memory_refs: set[tuple[str, int]] = set()
@@ -382,6 +386,8 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                 telegram_integration_id=integration_id if HISTORY_SCOPE in scopes else None, current_prompt_id=message.id,
                 history_scopes=scopes, at=job.owner_message_at, timezone=alarm.timezone if alarm else timezone, telegram_job=job,
                 allow_alarm=alarm_enabled and (alarm is not None or alarm_request(trusted_text)))
+            if management:
+                await register_management(registry, db, owner_id, management)
             if trigger_seed:
                 register_owner_trigger(registry, db, owner_id, f"telegram:{job.id}", trigger_seed)
             from app.ai.public_information import (
@@ -432,7 +438,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                         raise PolicyDenied('Owner binding or conversation sources changed')
                     authorize(connection, 'ai.personal.generate', external=True)
 
-            replayable_input = not (file_turn or job.quote or subtitles or alarm_tools)
+            replayable_input = not (file_turn or job.quote or subtitles or alarm_tools or management)
 
             async def event(kind: str, payload: Mapping[str, Any]) -> None:
                 nonlocal started_history_message_count, replayable_input

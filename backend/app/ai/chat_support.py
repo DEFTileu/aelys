@@ -21,6 +21,7 @@ from .models import ChatMessage, ContextSource
 from .owner_trigger_tools import TELEGRAM_DAILY_LIMIT
 from .owner_trigger_tools import TOOL as REGISTER_TRIGGER
 from .tools import ToolRegistry, write_identity
+from .trigger_management import PAUSE
 
 
 async def filter_history_messages(
@@ -386,6 +387,8 @@ async def _describe(db: AsyncSession, owner_id: str, tool: str, args: Mapping[st
     def item(title: Any, detail: Any = "", meta: Any = "") -> dict[str, str]:
         return {"title": str(title)[:300], "detail": str(detail)[:300], "meta": str(meta)[:100]}
 
+    if tool == PAUSE:
+        return "Pause personal agent trigger", args["name"], [item(args["name"], args["id"], f'Version {args["version"]}')]
     if tool == REGISTER_TRIGGER:
         items = [
             item("Trigger", ", ".join(f"{k}: {v}" for k, v in args["trigger"].items())),
@@ -436,7 +439,7 @@ def gate_writes(registry: ToolRegistry, db: AsyncSession, owner_id: str, *, conv
             continue
 
         async def propose(arguments: Mapping[str, Any], tool: str = descriptor.name) -> Mapping[str, Any]:
-            if tool == REGISTER_TRIGGER:
+            if tool in {PAUSE, REGISTER_TRIGGER}:
                 existing = await db.scalar(select(AIAction).where(AIAction.run_id == run_id, AIAction.tool == tool))
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status}
