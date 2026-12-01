@@ -86,7 +86,8 @@ async def test_generate_is_idempotent_and_drops_duplicates(client, fake_ai):
     assert body["new_words"][0]["box"] == 1 and body["new_words"][0]["due_on"] == iso(TODAY + timedelta(days=1))
     assert body["new_words"][0]["collocations"] == ["big orchard"]
     assert body["stats"] == {"total": 3, "mastered": 0, "streak": 0}
-    assert json.loads(calls[0][1])["excluded_words"] == ["harvest"] and "harvest" not in calls[0][0]
+    assert "harvest" not in calls[0][0]
+    assert json.loads(calls[0][1])["excluded_words"] == ["harvest"]
     again = await api.post("/api/v1/english/today/words", json={"day": iso(TODAY), "count": 5})
     assert again.status_code == 200 and again.json() == body
     assert len(calls) == 1
@@ -143,7 +144,9 @@ async def test_report_submit_replaces_same_day_and_lists(client, fake_ai):
     first = await api.post("/api/v1/english/reports", json={"day": iso(TODAY), "text": "  I goed to the harvest today.  "})
     assert first.status_code == 200, first.text
     assert first.json()["text"] == "I goed to the harvest today." and first.json()["result"]["errors"][0]["type"] == "tense"
-    assert json.loads(calls[0][1]) == {"learner_text": "I goed to the harvest today.", "target_words": ["harvest"]}
+    assert "harvest" not in calls[0][0]
+    assert json.loads(calls[0][1])["target_words"] == ["harvest"]
+    assert json.loads(calls[0][1])["text"] == "I goed to the harvest today."
     second = await api.post("/api/v1/english/reports", json={"day": iso(TODAY), "text": "A second, better attempt today."})
     assert second.json()["id"] == first.json()["id"] and second.json()["cefr"] == "C1"
     listing = (await api.get("/api/v1/english/reports")).json()
@@ -264,8 +267,7 @@ async def test_reports_feed_prompts(client, fake_ai):
     assert "Recent topics of the learner's life: gym, work." in user and "Frequent mistake types: article x5, tense x2." in user
     assert "article x5" not in system  # context goes to the untrusted user message
     await api.post("/api/v1/english/reports", json={"day": iso(TODAY), "text": "x" * 30})
-    assert "Recurring mistake types from previous reports: article x5, tense x2. If the learner repeats one, say so in summary_ru." in calls[1][0]
-    assert "article x5" not in calls[1][1]
+    assert json.loads(calls[1][1])["recurring_mistakes"] == [["article", 5], ["tense", 2]]
 
 
 @pytest.mark.asyncio
@@ -275,7 +277,8 @@ async def test_prompts_have_no_context_without_history(client, fake_ai):
     replies.extend([{"words": [word("a")]}, correction()])
     await api.post("/api/v1/english/today/words", json={"day": iso(TODAY), "count": 5})
     await api.post("/api/v1/english/reports", json={"day": iso(TODAY), "text": "x" * 30})
-    assert json.loads(calls[0][1]) == {"excluded_words": [], "learner_context": ""} and "Recurring" not in calls[1][0]
+    assert json.loads(calls[0][1]) == {"cefr": "B1", "context": "", "excluded_words": []}
+    assert json.loads(calls[1][1])["recurring_mistakes"] == []
 
 
 @pytest.mark.asyncio

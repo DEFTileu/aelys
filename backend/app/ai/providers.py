@@ -56,7 +56,9 @@ def _usage(body: Mapping[str, Any]) -> Usage:
             reported_cost = None
     except (InvalidOperation, ValueError):
         reported_cost = None
-    return Usage(int(u.get("input_tokens", u.get("prompt_tokens", 0)) or 0), int(u.get("output_tokens", u.get("completion_tokens", 0)) or 0), Decimal("0.01") * search_requests, reported_cost)
+    return Usage(int(u.get("input_tokens", u.get("prompt_tokens", 0)) or 0), int(u.get("output_tokens", u.get("completion_tokens", 0)) or 0), Decimal("0.01") * search_requests, reported_cost,
+                 any(type(u.get(k)) is int and u[k] >= 0 for k in ("input_tokens", "prompt_tokens"))
+                 and any(type(u.get(k)) is int and u[k] >= 0 for k in ("output_tokens", "completion_tokens")))
 
 
 def _safe_source_url(value: Any) -> str | None:
@@ -139,12 +141,13 @@ def _openrouter_source_entries(message: Mapping[str, Any]) -> list[Mapping[str, 
 
 
 def _streamed_usage(request: ProviderRequest, usage: Usage, output: str) -> Usage:
-    # shortcut: chars/4 when a stream omits usage, so the budget never sees zero; drop once both providers always report it.
-    if usage.input_tokens and usage.output_tokens:
+    # Some streams report a monetary charge without token counts. Keep a
+    # display estimate while billing uses the provider's reported charge.
+    if usage.confirmed and (usage.input_tokens or usage.output_tokens or usage.reported_cost is None):
         return usage
     return Usage(usage.input_tokens or sum(len(m.content) for m in request.messages) // 4,
                  usage.output_tokens or len(output) // 4,
-                 usage.extra_cost, usage.reported_cost)
+                 usage.extra_cost, usage.reported_cost, confirmed=False)
 
 
 def _arguments(raw: str) -> Mapping[str, Any]:
@@ -214,7 +217,7 @@ def _openai_messages(messages: tuple[ChatMessage, ...]) -> list[dict[str, Any]]:
 class _BaseAdapter:
     def __init__(self, transport: HttpTransport, secrets: SecretStore, secret_ref: SecretRef, base_url: str):
         self._transport, self._secrets, self._ref, self._base_url = transport, secrets, secret_ref, base_url.rstrip("/")
-        self.last_usage = Usage()
+        self.last_usage = Usage(confirmed=False)
 
     def _headers(self) -> dict[str, str]:
         return {"content-type": "application/json", "authorization": f"Bearer {self._secrets._resolve_for_provider_call(self._ref)}"}
@@ -265,7 +268,8 @@ class ClaudeAdapter(_BaseAdapter):
     def _headers(self) -> dict[str, str]:
         return {"content-type":"application/json","x-api-key":self._secrets._resolve_for_provider_call(self._ref),"anthropic-version":"2023-06-01"}
 
-    def _payload(self, request: ProviderRequest) -> dict[str, Any]:
+    @staticmethod
+    def payload(request: ProviderRequest) -> dict[str, Any]:
         system = [m.content for m in request.messages if m.role == "system"]
         messages = _claude_messages(request.messages)
         # Current Claude models reject sampling params and thinking budgets with 400; effort is the only control.
@@ -281,7 +285,7 @@ class ClaudeAdapter(_BaseAdapter):
         return payload
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
-        response = await self._post("/v1/messages", self._payload(request), media=any(m.media for m in request.messages))
+        response = await self._post("/v1/messages", self.payload(request), media=any(m.media for m in request.messages))
         self.last_usage = _usage(response.body)
         content = response.body.get("content", [])
         text = "".join(str(part.get("text", "")) for part in content if isinstance(part, Mapping) and part.get("type") == "text")
@@ -293,12 +297,16 @@ class ClaudeAdapter(_BaseAdapter):
                                 source_details=_bounded_source_details(entries))
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[str]:
-        self.last_usage = Usage()
-        async for item in self._stream("/v1/messages", self._payload(request), media=any(m.media for m in request.messages)):
+        self.last_usage = Usage(confirmed=False)
+        async for item in self._stream("/v1/messages", self.payload(request), media=any(m.media for m in request.messages)):
             if item.get("type") == "error" or item.get("error"):
                 raise ProviderError("provider stream failed")
-            if item.get("usage"):
-                self.last_usage = _usage(item)
+            if item.get("type") == "message_start":
+                self.last_usage = replace(_usage(item.get("message") or {}), confirmed=False, reported_cost=None)
+            elif item.get("usage"):
+                update = _usage(item)
+                self.last_usage = replace(update, input_tokens=max(self.last_usage.input_tokens, update.input_tokens),
+                                          confirmed=update.confirmed or (self.last_usage.input_tokens > 0 and update.output_tokens > 0))
             if item.get("type") == "content_block_delta":
                 delta = item.get("delta", {})
                 if delta.get("type") == "text_delta":
@@ -308,20 +316,21 @@ class ClaudeAdapter(_BaseAdapter):
         """Same result as complete(), with text deltas reported while the model writes."""
         text: list[str] = []
         tools: dict[int, dict[str, Any]] = {}
-        usage, request_id, finished = Usage(), None, False
-        async for item in self._stream("/v1/messages", self._payload(replace(request, stream=True)), media=any(m.media for m in request.messages)):
+        usage, request_id, finished = Usage(confirmed=False), None, False
+        async for item in self._stream("/v1/messages", self.payload(replace(request, stream=True)), media=any(m.media for m in request.messages)):
             kind = item.get("type")
             if kind == "error" or item.get("error"):
                 raise ProviderError("provider stream failed")
             if kind == "message_start":
                 message = item.get("message") or {}
-                request_id, usage = message.get("id"), _usage(message)
+                request_id, usage = message.get("id"), replace(_usage(message), confirmed=False, reported_cost=None)
             elif kind == "message_delta" and item.get("usage"):
                 delta_usage = _usage(item)
                 usage = Usage(max(usage.input_tokens, delta_usage.input_tokens),
                               max(usage.output_tokens, delta_usage.output_tokens),
                               max(usage.extra_cost, delta_usage.extra_cost),
-                              delta_usage.reported_cost if delta_usage.reported_cost is not None else usage.reported_cost)
+                              delta_usage.reported_cost if delta_usage.reported_cost is not None else usage.reported_cost,
+                              delta_usage.confirmed or (usage.input_tokens > 0 and delta_usage.output_tokens > 0))
             elif kind == "content_block_start":
                 block = item.get("content_block") or {}
                 if block.get("type") == "tool_use":
@@ -346,13 +355,16 @@ class ClaudeAdapter(_BaseAdapter):
 class OpenRouterAdapter(_BaseAdapter):
     kind = ProviderKind.OPENROUTER
 
-    def _payload(self, request: ProviderRequest) -> dict[str, Any]:
+    @staticmethod
+    def payload(request: ProviderRequest) -> dict[str, Any]:
         tools = ([] if request.web_search else [{"type": "function", "function": {"name": str(tool["name"]), "description": str(tool.get("description", "")), "parameters": tool.get("input_schema") or {"type": "object"}}} for tool in request.tools])
         payload: dict[str, Any] = {"model": request.model, "messages": _openai_messages(request.messages), "max_tokens": request.max_tokens, "temperature": float(request.temperature), "stream": request.stream, **({"tools": tools} if tools else {}), **({"reasoning": {"effort": request.effort}} if request.effort else {}), **({"plugins": [{"id": "web", "engine": "exa", "max_results": 3}]} if request.web_search else {})}
+        if request.stream and request.include_stream_usage:
+            payload["stream_options"] = {"include_usage": True}
         return payload
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
-        response = await self._post("/api/v1/chat/completions", self._payload(request), media=any(m.media for m in request.messages))
+        response = await self._post("/api/v1/chat/completions", self.payload(request), media=any(m.media for m in request.messages))
         usage = _usage(response.body)
         if request.web_search and usage.reported_cost is None:
             usage = replace(usage, extra_cost=Decimal("0.007"))
@@ -365,8 +377,8 @@ class OpenRouterAdapter(_BaseAdapter):
                                 source_details=_bounded_source_details(entries))
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[str]:
-        self.last_usage = Usage()
-        async for item in self._stream("/api/v1/chat/completions", self._payload(request), media=any(m.media for m in request.messages)):
+        self.last_usage = Usage(confirmed=False)
+        async for item in self._stream("/api/v1/chat/completions", self.payload(request), media=any(m.media for m in request.messages)):
             if item.get("error"):
                 raise ProviderError("provider stream failed")
             if item.get("usage"):
@@ -380,8 +392,8 @@ class OpenRouterAdapter(_BaseAdapter):
         """Same result as complete(), with text deltas reported while the model writes."""
         text: list[str] = []
         tools: dict[int, dict[str, Any]] = {}
-        usage, request_id, finished = Usage(), None, False
-        payload = {**self._payload(replace(request, stream=True)), "stream_options": {"include_usage": True}}
+        usage, request_id, finished = Usage(confirmed=False), None, False
+        payload = self.payload(replace(request, stream=True, include_stream_usage=True))
         async for item in self._stream("/api/v1/chat/completions", payload, media=any(m.media for m in request.messages)):
             if item.get("error"):
                 raise ProviderError("provider stream failed")

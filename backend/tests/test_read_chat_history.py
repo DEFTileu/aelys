@@ -11,7 +11,15 @@ from app.ai.errors import PolicyDenied, ToolValidationError
 from app.ai.memory import remember
 from app.ai.models import PermissionContext, ProviderKind, ToolCall, Usage
 from app.ai.personal_tools import personal_tool_registry
-from app.core.models import AIConversation, AIMessage, AIRun, AIRunEvent, Task, now
+from app.core.models import (
+    AIConversation,
+    AIMessage,
+    AIRun,
+    AIRunEvent,
+    Project,
+    Task,
+    now,
+)
 from app.integrations import telegram_personal_dialogue as dialogue
 from app.integrations import telegram_service as service
 from app.integrations.telegram_models import TelegramIntegration, TelegramPersonalJob
@@ -33,6 +41,7 @@ async def add_turn(db, integration, update_id, *, at=AT, conversation=None, chan
                    status='completed', legacy=False, refs=None, reply='Past Telegram answer', deleted=False):
     if conversation is None:
         conversation = AIConversation(owner_id=integration.owner_id, title='Telegram assistant',
+                                      tool_scope_json={'scopes': ['chat_history.read', 'notes.read']},
                                       deleted_at=at if deleted else None)
         db.add(conversation)
         await db.flush()
@@ -48,6 +57,7 @@ async def add_turn(db, integration, update_id, *, at=AT, conversation=None, chan
     if channel == 'personal':
         db.add(TelegramPersonalJob(owner_id=integration.owner_id, integration_id=integration.id,
                                    telegram_update_id=update_id, conversation_id=conversation.id,
+                                   recipient_telegram_id=integration.owner_telegram_id, recipient_bot_id=integration.bot_id,
                                    run_id=run.id, state='done' if status == 'completed' else status))
     answer = None
     if status == 'completed':
@@ -112,7 +122,8 @@ async def test_history_stable_pages_across_filtered_records_and_timestamp_ties(s
         _, tied_two, _ = await add_turn(db, item, 2, reply='z' * 9000)
         refs = [{'kind': 'owner_memory_fact', 'id': 'missing', 'version': 1}]
         _, _, stale_reply = await add_turn(db, item, 3, at=AT + timedelta(hours=1), refs=refs)
-        tools = registry(db, item)
+        _, current, _ = await add_turn(db, item, 4, at=AT + timedelta(hours=3), status='running')
+        tools = registry(db, item, current)
         args = {**period(end=AT + timedelta(hours=2)), 'limit': 1}
         page = await read(tools, args)
         assert page['messages'] == []
@@ -129,6 +140,55 @@ async def test_history_stable_pages_across_filtered_records_and_timestamp_ties(s
         assert all(len(m['content']) <= 1200 for m in seen)
         excluded = await read(tools, period(start=AT - timedelta(days=1), end=AT))
         assert excluded['messages'] == []
+
+
+async def test_paged_history_obeys_durable_grants_and_project_on_each_page(setup):
+    _, sessions, _, integration_id = await bound(setup)
+    async with sessions.begin() as db:
+        item = await db.get(TelegramIntegration, integration_id)
+        past, question, answer = await add_turn(
+            db, item, 1, refs=[{'kind': 'source_scopes', 'scopes': ['notes.read']}])
+        tracked_run = await db.scalar(select(AIRun).where(AIRun.prompt_message_id == question.id))
+        tracked_run.request_fingerprint = 'tracked'
+        completion = await db.scalar(select(AIRunEvent).where(AIRunEvent.run_id == tracked_run.id))
+        completion.payload = {**completion.payload, 'history_provenance_version': 1}
+        _, unknown_prompt, _ = await add_turn(
+            db, item, 4, refs=[{'kind': 'source_scopes', 'scopes': ['notes.read']}])
+        unknown_run = await db.scalar(select(AIRun).where(AIRun.prompt_message_id == unknown_prompt.id))
+        unknown_run.request_fingerprint = 'legacy-untracked'
+        other, _, _ = await add_turn(db, item, 2)
+        project = Project(owner_id=item.owner_id, name='Another project')
+        db.add(project)
+        await db.flush()
+        other.project_id = project.id
+        active, prompt, _ = await add_turn(db, item, 3, at=AT + timedelta(hours=1), status='running')
+        assert past.id != active.id
+        active_id, prompt_id = active.id, prompt.id
+        question_id, answer_id = question.id, answer.id
+
+    async with sessions() as db:
+        item = await db.get(TelegramIntegration, integration_id)
+        active = await db.get(AIConversation, active_id)
+        tools = registry(db, item, await db.get(AIMessage, prompt_id), history_scopes=frozenset({SCOPE, 'notes.read'}))
+        first = await read(tools, {**period(), 'limit': 1})
+        assert [entry['id'] for entry in first['messages']] == [answer_id]
+        assert first['next_before_message_id'] == answer_id
+        page = {**period(), 'before_message_id': answer_id}
+        second = await read(tools, page)
+        assert [entry['id'] for entry in second['messages']] == [question_id]
+        assert set(second['source_scopes']) == {'notes.read'}
+
+        async with sessions.begin() as writer:
+            changed = await writer.get(AIConversation, active_id)
+            changed.tool_scope_json = {'scopes': ['chat_history.read']}
+        # Same tool instance, same cursor, original grant still cached in this session.
+        assert 'notes.read' in active.tool_scope_json['scopes']
+        assert (await read(tools, page))['messages'] == []
+        assert (await read(tools, period()))['messages'] == []
+        async with sessions.begin() as writer:
+            changed = await writer.get(AIConversation, active_id)
+            changed.tool_scope_json = {'scopes': []}
+        assert 'error' in await read(tools, page)
 
 
 @pytest.mark.parametrize('args', [

@@ -325,3 +325,23 @@ async def test_unavailable_project_cannot_create_task(ai_test_engine):
         result = await approve_action(db, owner_id, action_id)
         assert result.status == 'failed' and result.result_json['error']['code'] == 'TOOL_ERROR'
         assert await db.scalar(select(func.count()).select_from(Task)) == 0
+
+
+async def test_approved_alarm_concurrent_delivery_creates_one_notification(ai_test_engine, monkeypatch):
+    import asyncio
+
+    from app.ai.actions import approve_action
+    from app.core import db as database
+    from app.core.models import Notification
+    from app.domains.owner_alarms import deliver_alarms
+
+    at = datetime(2026, 11, 12, 8, tzinfo=UTC)
+    factory = async_sessionmaker(ai_test_engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    owner, action = await seed(factory, tool="create_alarm", arguments={
+        "kind": "alarm", "title": "Morning", "notify_at": at.isoformat(), "timezone": "UTC"})
+    async with factory() as db:
+        assert (await approve_action(db, owner, action)).status == "approved"
+    await asyncio.gather(deliver_alarms(at), deliver_alarms(at))
+    async with factory() as db:
+        assert list(await db.scalars(select(Notification.title).where(Notification.owner_id == owner))) == ["Morning"]

@@ -6,18 +6,25 @@ long provider waits do not hold the polling loop or a database writer lock.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from app.ai import api as ai_api
+from app.ai.alarm_dialogue import alarm_clarification
 from app.ai.chat_history import HISTORY_SCOPE
-from app.ai.chat_support import owner_timezone, system_prompt
+from app.ai.chat_support import (
+    conversation_history,
+    history_source_refs,
+    owner_timezone,
+)
 from app.ai.crypto import decrypt_secret
 from app.ai.errors import (
     BudgetExceeded,
@@ -25,6 +32,7 @@ from app.ai.errors import (
     PolicyDenied,
     RunCancelled,
 )
+from app.ai.memory import refresh_context_memory
 from app.ai.models import (
     Capability,
     ChatMessage,
@@ -35,11 +43,16 @@ from app.ai.models import (
     RoutingRequest,
     TaskKind,
 )
+from app.ai.owner_agent import OwnerTrigger, memory_request_scopes, owner_system_prompt
+from app.ai.owner_time import alarm_request
+from app.ai.owner_trigger_tools import SCOPE as TRIGGER_SCOPE
+from app.ai.owner_trigger_tools import owner_trigger_request, register_owner_trigger
 from app.ai.router import supports_tool_calling
 from app.ai.turn import run_tool_turn
 from app.ai.usage import UsageRecord
 from app.core import db as database
 from app.core.models import (
+    AIConversation,
     AIMessage,
     AIProvider,
     AIProviderSecret,
@@ -54,7 +67,7 @@ from sqlalchemy import func, select
 from .telegram_answer_format import TEXT_LIMIT, presented_answer_message
 from .telegram_command_errors import error_code, personal_failure_notice, safe_code
 from .telegram_models import TelegramIntegration, TelegramPersonalJob
-from .telegram_personal import authorize
+from .telegram_personal import TELEGRAM_DEFAULT_SOURCES, authorize
 from .telegram_personal_queue import (
     claim_personal_job,
     notify_interrupted_personal_jobs,
@@ -76,37 +89,33 @@ _active_jobs: dict[str, str] = {}
 # The source of a turn decides what it may do, not the wording of the request:
 # Russian phrasing is too varied to classify, and writes are versioned and
 # there is no delete tool. Quotes and files are untrusted, so they stay read-only.
-_READ_SCOPES = frozenset({'tasks.read', 'notes.read', 'calendar.read', HISTORY_SCOPE})
-_WRITE_SCOPES = frozenset({'tasks.write', 'notes.write', 'calendar.write', 'reminders.write'})
 _WRITE_TOOLS = frozenset({'create_task', 'update_task', 'complete_task', 'create_note',
-                          'create_event', 'create_reminder', 'remember', 'forget'})
-# Memory stays opt-in: a fact is stored or dropped only on an explicit request.
-_MEMORY_REQUEST = re.compile(
-    r'(?i)(?:^|[.!?;,:\n]|\b(?:и|and)\s+)\s*'
-    r'(?:(?:пожалуйста|please)\s*,?\s*)?'
-    r'(?P<verb>запомни|remember|забудь|forget)\b',
-)
+                          'create_event', 'create_reminder', 'remember', 'forget', 'create_alarm', 'register_personal_agent_trigger'})
+_READ_SCOPES = frozenset({'tasks.read', 'notes.read', 'calendar.read'})
+_DOMAIN_WRITES = {
+    'tasks.read': {'tasks.write', 'reminders.write'},
+    'notes.read': {'notes.write'},
+    'calendar.read': {'calendar.write'},
+}
+
+def _sources(conversation: AIConversation) -> frozenset[str]:
+    stored = conversation.tool_scope_json
+    values = stored.get('scopes') if isinstance(stored, dict) else None
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        return frozenset()
+    return frozenset(values) & (TELEGRAM_DEFAULT_SOURCES | {'knowledge.read'})
 
 
-def _trusted_owner_text(text: str) -> str:
-    # Inline quotation and code are data too, even when embedded in owner text.
-    text = re.sub(r'```[\s\S]*?```|`[^`]*`', ' ', text)
-    text = re.sub(r'(?m)^\s*>[^\n]*', ' ', text)
-    text = re.sub(r'''"[^"]*"|«[^»]*»|“[^”]*”|(?<!\w)'[^']*'(?!\w)''', ' ', text)
-    return text
-
-
-def owner_scopes(text: str, *, quoted: bool = False) -> frozenset[str]:
+def owner_scopes(text: str, *, quoted: bool = False, sources: frozenset[str] = TELEGRAM_DEFAULT_SOURCES) -> frozenset[str]:
     if quoted:
-        return _READ_SCOPES
-    scopes = set(_READ_SCOPES | _WRITE_SCOPES)
-    for request in _MEMORY_REQUEST.finditer(_trusted_owner_text(text)):
-        scopes.add('memory.remember' if request['verb'].casefold() in {'запомни', 'remember'} else 'memory.forget')
-    return frozenset(scopes)
+        return sources & _READ_SCOPES
+    writes = {scope for source in sources for scope in _DOMAIN_WRITES.get(source, ())}
+    return sources | writes | memory_request_scopes(text)
 
 
 async def _send_owner(
-    integration_id: str, text: str, *, answer_run_id: str | None = None,
+    integration_id: str, text: str, *, job_id: str | None = None,
+    required_sources: frozenset[str] = frozenset(), answer_run_id: str | None = None,
     progress: TurnProgress | None = None,
 ) -> None:
     from .telegram_service import TelegramClient
@@ -114,6 +123,15 @@ async def _send_owner(
         item = await db.get(TelegramIntegration, integration_id)
         if not item or not item.enabled or item.deleted_at or not item.encrypted_token or not item.owner_telegram_id:
             return
+        if job_id is not None:
+            job = await db.get(TelegramPersonalJob, job_id)
+            if not job or not job.bound_to(item):
+                return
+            if job.state != 'failed':
+                conversation = await db.get(AIConversation, job.conversation_id)
+                if (not conversation or conversation.deleted_at or conversation.owner_id != job.owner_id
+                        or not required_sources <= _sources(conversation)):
+                    return
         if progress and progress.run_id and (
             item.owner_id != progress.owner_id or item.owner_telegram_id != progress.owner_chat
             or item.bot_id != progress.bot_id
@@ -142,6 +160,48 @@ async def _send_owner(
                 await client.send_message(chat_id, chunk, entities=entities)
             else:
                 await client.send_message(chat_id, chunk)
+
+
+class _LiveDraft:
+    """Best-effort preview of the reply while the model writes it.
+
+    The final sendMessage stays the only delivered reply. Any draft failure (old Bot API,
+    rate limit, network) turns the preview off for this turn and never fails the turn.
+    """
+    INTERVAL_SECONDS = 1.0
+
+    def __init__(self, item: TelegramIntegration, draft_id: int, check_grants: Callable[[], Awaitable[None]]) -> None:
+        from .telegram_service import TelegramClient
+        self._item, self._chat_id, self._draft_id = item, item.owner_telegram_id, draft_id or 1
+        self._check_grants = check_grants
+        self._client = TelegramClient(decrypt_secret(item.encrypted_token or ''))
+        self._sent_at = 0.0
+        self._enabled = True
+
+    async def _call(self, method: str, *args: Any) -> bool:
+        try:
+            await self._check_grants()
+            authorize(self._item, 'telegram.notify_owner', external=True)
+            async with asyncio.timeout(5):
+                await getattr(self._client, method)(self._chat_id, *args)
+            return True
+        except Exception:  # noqa: BLE001 - a preview never affects the turn
+            return False
+
+    async def typing(self) -> None:
+        await self._call('send_chat_action', 'typing')
+
+    async def __call__(self, text: str) -> None:
+        text = text.strip()[:4096]
+        if not self._enabled or not text or time.monotonic() - self._sent_at < self.INTERVAL_SECONDS:
+            return
+        self._sent_at = time.monotonic()
+        self._enabled = await self._call('send_message_draft', self._draft_id, text)
+
+    async def close(self) -> None:
+        # Closing a dead connection must not mask the error that ended the dialogue.
+        with contextlib.suppress(Exception):
+            await self._client.aclose()
 
 
 async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), notify: bool = True, progress: TurnProgress | None = None) -> None:
@@ -177,7 +237,7 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
         await _send_owner(
             integration_id, STOPPED if code == CANCELLED
             else personal_failure_notice(code, job_id, run_id, sum(writes.values()), writes.get('create_task', 0)),
-            progress=progress,
+            job_id=job_id, progress=progress,
         )
     except Exception:  # noqa: BLE001 - no request bodies or provider/token errors in logs
         logger.info('Telegram personal failure notice unavailable')
@@ -190,10 +250,9 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             job = await db.get(TelegramPersonalJob, job_id)
             if not job or job.state != 'running':
                 return
-            integration = await db.get(TelegramIntegration, job.integration_id)
-            if not integration or integration.owner_id != job.owner_id or not integration.enabled or not integration.owner_telegram_id:
+            item = await db.get(TelegramIntegration, job.integration_id)
+            if not item or not job.bound_to(item):
                 raise PolicyDenied('inactive owner connection')
-            item = integration
             owner_id, integration_id = job.owner_id, item.id
             authorize(item, 'ai.personal.write')
             media = None
@@ -223,7 +282,6 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             conversation_id = job.conversation_id
             if not conversation_id:
                 raise ModelUnavailable('Conversation required')
-            from app.core.models import AIConversation
             conversation = await db.get(AIConversation, conversation_id)
             if not conversation or conversation.owner_id != owner_id or conversation.deleted_at:
                 raise PolicyDenied('Conversation is outside owner scope')
@@ -236,7 +294,15 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                 del data
                 authorize(item, 'ai.personal.write')
                 job.text = trusted_text
-            scopes = frozenset() if file_turn else owner_scopes(trusted_text, quoted=bool(job.quote))
+            sources = _sources(conversation)
+            scopes = frozenset() if file_turn else owner_scopes(trusted_text, quoted=bool(job.quote), sources=sources)
+            trigger_seed = None if file_turn or job.quote else owner_trigger_request(trusted_text, owner_timezone(item.timezone), at=job.owner_message_at, telegram=True)
+            if trigger_seed:
+                scopes |= {TRIGGER_SCOPE}
+            required_sources = scopes & sources
+            if not file_turn and 'chat_history.read' in sources:
+                scopes |= {HISTORY_SCOPE}
+                required_sources |= {'chat_history.read'}
             memory_refs: set[tuple[str, int]] = set()
             message = AIMessage(conversation_id=conversation_id, role='user',
                                 content='Файл из Telegram. Ответь сводкой; действия выполняются только следующим сообщением владельца.' if file_turn else trusted_text,
@@ -260,6 +326,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             service = ai_api._service(provider, provider_secret, cancel_check=cancelled)
             manual_model = item.model if item.model and item.model != 'auto' else None
             tools_supported = supports_tool_calling(service.models, manual_model)
+            service.budget = ai_api.ProviderBudget(db, provider, run)
             if scopes and not tools_supported:
                 raise ModelUnavailable('Configured model does not support tools')
             media_capabilities = frozenset({Capability.IMAGES if media.kind == 'photo' else Capability.DOCUMENTS}) if media and media.kind in {'photo','pdf'} else frozenset()
@@ -276,17 +343,11 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                     mime = 'application/pdf' if media.kind == 'pdf' else 'image/jpeg'
                     media_content = (MediaContent(mime, data, 'input.pdf' if media.kind == 'pdf' else 'photo.jpg'),)
                 del data
-            from app.ai.chat_support import conversation_history
-            from app.ai.memory import refresh_context_memory
-            history = await conversation_history(db, owner_id, conversation_id, message, limit=20)
-            # History ends with the current owner question. Track prior messages by identity
-            # so injected memory, quotes and tool-loop messages never enter the count.
+            history = await conversation_history(db, owner_id, conversation_id, message, limit=20, scopes=scopes)
+            memory_refs.update(ref for entry in history for ref in entry.memory_refs)
+            messages = history
             prior_message_ids = {id(entry) for entry in history[:-1]}
             history_message_count = started_history_message_count = 0
-            memory_refs.update(ref for entry in history for ref in entry.memory_refs)
-            history_enabled = tools_supported and HISTORY_SCOPE in scopes
-            prompt = system_prompt(owner_timezone(item.timezone), tools=history_enabled, channel='telegram')
-            messages = (ChatMessage('system', prompt), *history)
             if not file_turn:
                 from app.ai.memory import select_relevant_facts
                 facts = await select_relevant_facts(db, owner_id, trusted_text[:2000])
@@ -302,34 +363,49 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                 messages = (*messages, ChatMessage('user', '\n'.join(part for part in (job.text, file_text) if part) or 'Сделай краткую сводку файла.',
                                                     untrusted=True, media=media_content))
             if job.quote:
-                messages = (*messages, ChatMessage('user', job.quote, untrusted=True))
+                messages = (*messages[:-1], ChatMessage('user', job.quote, untrusted=True), messages[-1])
+            subtitles = None
             if not file_turn:
                 from app.ai.youtube import youtube_transcript_message
                 if subtitles := await youtube_transcript_message(trusted_text, job.quote):
                     messages = (*messages, subtitles)
-            from app.ai.personal_tools import personal_tool_registry
-            registry = personal_tool_registry(
-                db, owner_id, run_id, source_message_id=f'{integration_id}:{job.telegram_message_id or job.telegram_update_id}',
-                telegram_integration_id=integration_id if history_enabled else None,
-                current_prompt_id=message.id if history_enabled else None,
+            from app.ai.personal_tools import (
+                personal_tool_registry,
+                register_chat_sources,
             )
-            search_enabled = not file_turn and tools_supported and provider.kind in {'claude', 'openrouter'}
-            if search_enabled:
-                from app.ai.public_information import (
-                    PUBLIC_INFORMATION_SCOPES,
-                    register_public_information,
-                )
-                from app.ai.web_search import register_web_search
-                register_web_search(registry)
+            timezone = owner_timezone(item.timezone)
+            alarm_enabled = not file_turn and not job.quote and "reminders.write" in scopes
+            alarm = None
+            if alarm_enabled:
+                alarm = await alarm_clarification(db, run, message, job.owner_message_at, timezone, job)
+            registry = personal_tool_registry(db, owner_id, run_id, source_message_id=f'{integration_id}:{job.telegram_message_id or job.telegram_update_id}',
+                telegram_integration_id=integration_id if HISTORY_SCOPE in scopes else None, current_prompt_id=message.id,
+                history_scopes=scopes, at=job.owner_message_at, timezone=alarm.timezone if alarm else timezone, telegram_job=job,
+                allow_alarm=alarm_enabled and (alarm is not None or alarm_request(trusted_text)))
+            if trigger_seed:
+                register_owner_trigger(registry, db, owner_id, f"telegram:{job.id}", trigger_seed)
+            from app.ai.public_information import (
+                PUBLIC_INFORMATION_SCOPES,
+                register_public_information,
+            )
+            public_scopes = PUBLIC_INFORMATION_SCOPES if 'web.search' in scopes else frozenset()
+            if public_scopes:
                 register_public_information(registry)
-                external_scopes = PUBLIC_INFORMATION_SCOPES | {'web.search'}
-            else:
-                external_scopes = frozenset()
             projects = frozenset((await db.execute(select(Project.id).where(Project.owner_id == owner_id,
                                                                             Project.deleted_at.is_(None)))).scalars())
-            context = PermissionContext(actor=f'telegram-personal:{run_id}', scopes=(scopes | external_scopes) if tools_supported else frozenset(),
-                                        project_ids=projects, policy_id='telegram-owner', external_scopes=external_scopes)
-            use_tools = bool(context.scopes)
+            context = PermissionContext(actor=f'telegram-personal:{run_id}', scopes=scopes | public_scopes,
+                                        project_ids=projects, policy_id='telegram-owner', external_scopes=(scopes & {'web.search'}) | public_scopes)
+            register_chat_sources(registry, db, conversation, message.id, context.scopes)
+            trigger: OwnerTrigger = 'telegram_text'
+            if file_turn:
+                trigger = 'telegram_file'
+            elif job.quote:
+                trigger = 'telegram_quote'
+            elif media:
+                trigger = 'telegram_voice'
+            tool_names = tuple(schema['name'] for schema in registry.schemas(context.scopes))
+            messages = (ChatMessage('system', owner_system_prompt(timezone, trigger=trigger, tool_names=tool_names, at=job.owner_message_at)), *messages)
+            use_tools = bool(tool_names)
             request = RoutingRequest(TaskKind.TOOL_ACTION if use_tools else TaskKind.UNKNOWN,
                                      required_capabilities=media_capabilities | (frozenset({Capability.TOOL_CALLING}) if use_tools else frozenset()),
                                      privacy=PrivacyClass.PERSONAL, manual_model=manual_model,
@@ -337,18 +413,30 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                                      request_budget=min(Decimal(100), remaining))
             await db.commit()  # release the writer before any provider wait
 
-            async def check() -> bool:
-                await db.refresh(item); await db.refresh(job)
-                inactive = (not item.enabled or item.deleted_at is not None or not item.encrypted_token
-                            or item.owner_telegram_id != progress.owner_chat or item.bot_id != progress.bot_id
-                            or job.state != 'running')
-                if not inactive:
-                    authorize(item, 'ai.personal.generate', external=True)
-                await db.commit()
-                return inactive or await cancelled()
+            project_id = conversation.project_id
+
+            async def check_grants() -> None:
+                async with database.SessionLocal() as grants:
+                    connection = await grants.get(TelegramIntegration, integration_id)
+                    queued = await grants.get(TelegramPersonalJob, job_id)
+                    chat = await grants.get(AIConversation, conversation_id)
+                    if (not connection or not queued or not queued.bound_to(connection) or queued.state != 'running'
+                            or not chat or chat.deleted_at or queued.conversation_id != chat.id
+                            or chat.owner_id != owner_id or chat.project_id != project_id
+                            or not required_sources <= _sources(chat)):
+                        raise PolicyDenied('Owner binding or conversation sources changed')
+                    authorize(connection, 'ai.personal.generate', external=True)
+
+            replayable_input = not (file_turn or job.quote or subtitles)
 
             async def event(kind: str, payload: Mapping[str, Any]) -> None:
-                nonlocal started_history_message_count
+                nonlocal started_history_message_count, replayable_input
+                if kind == 'ai.tool.result':
+                    tool_output = payload.get('result')
+                    if (not isinstance(tool_output, dict) or 'error' in tool_output
+                            or payload.get('tool') in {'web_search', 'get_weather', 'get_exchange_rate',
+                                                       'register_personal_agent_trigger'}):
+                        replayable_input = False
                 authorize(item, 'ai.personal.write')
                 if kind == 'ai.run.started':
                     started_history_message_count = history_message_count
@@ -385,43 +473,63 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
 
             async def account(cost: Decimal, input_tokens: int, output_tokens: int) -> None:
                 authorize(item, 'ai.personal.write')
-                run.cost_estimate = cost
+                run.cost_estimate = max(run.cost_estimate, cost)
                 run.token_counts = {'input': input_tokens, 'output': output_tokens}
                 await db.commit()
 
+            await check_grants()
             await progress.start(db, item, run)
-            result = await execute_turn(run_id, run_tool_turn(
-                service, UUID(run_id), request, messages, registry, context,
-                parse_call=ai_api._tool_call, on_event=event, on_usage=account,
-                refresh_messages=refresh_memory_messages, cancel_check=check,
-                append_search_sources=False,
-            ))
-            if await check():
-                raise RunCancelled('Owner connection changed')
+            live = _LiveDraft(item, job.telegram_update_id, check_grants)
+            try:
+                if progress.delivery_status == 'failed':
+                    await live.typing()
+                result = await execute_turn(run_id, run_tool_turn(
+                    service, UUID(run_id), request, messages, registry, context,
+                    parse_call=ai_api._tool_call, on_event=event, on_usage=account,
+                    refresh_messages=refresh_memory_messages, check_grants=check_grants,
+                    cancel_check=cancelled, append_search_sources=False,
+                    on_text=live if progress.delivery_status != 'unknown' else None, alarm=alarm,
+                ))
+            finally:
+                await live.close()
+            await check_grants()
             await guard_running(db, run_id, owner_id)
             authorize(item, 'ai.personal.write')
             memory_refs.update(result.memory_refs)
             reply = result.text or ''
             if result.followup_pending:
                 reply += '\nДостигнут лимит шагов. Выполненные действия сохранены; уточни следующий шаг.'
-            reply = reply.strip() or 'Готово.'
-            reply_message = AIMessage(
-                conversation_id=conversation_id, role='assistant', content=reply, source_refs_json=[
-                    {'kind': 'owner_memory_fact', 'id': fact_id, 'version': version}
-                    for fact_id, version in sorted(memory_refs)
-                ],
-            )
+            reply = reply.strip() or 'Модель завершила запрос без текстового ответа.'
+            refs = [{'kind':'owner_memory_fact','id':fact_id,'version':version} for fact_id, version in sorted(memory_refs)]
+            if result.recalled_history:
+                refs.append({'kind': 'chat_history'})
+            replayable_input = replayable_input and not result.followup_pending and not result.recalled_history
+            refs.extend(history_source_refs(history, result.source_scopes, isolated=not replayable_input))
+            provenance_complete = replayable_input and all(
+                not entry.untrusted and (entry.recall_safe or entry.memory_refs or entry.source_scopes)
+                for entry in history
+            ) and not any(ref.get('kind') == 'history_boundary' for ref in refs)
+            reply_message = AIMessage(conversation_id=conversation_id, role='assistant', content=reply, source_refs_json=refs)
             db.add(reply_message)
+            if alarm:
+                await db.flush()
+                alarm.record(run, reply_message)
+            if (not refs and not file_turn and not job.quote and result.steps == 1 and not result.followup_pending
+                    and not subtitles and history and all(chat.recall_safe and not chat.untrusted for chat in history)):
+                await db.flush()
+                run.recallable_reply_id = reply_message.id
             run.status, run.completed_at = 'completed', now()
-            run.token_counts, run.cost_estimate = {'input': result.input_tokens, 'output': result.output_tokens}, result.cost
+            run.token_counts, run.cost_estimate = {'input': result.input_tokens, 'output': result.output_tokens}, max(run.cost_estimate, result.cost)
             job.state, job.finished_at = 'done', now(); job.version += 1
             await db.flush()
             await event('ai.run.completed', {
                 'run_id': run_id, 'estimated_cost': str(result.cost), 'text_length': len(reply),
                 'reply_message_id': reply_message.id,
+                **({'history_provenance_version': 1} if provenance_complete else {}),
             })
         try:
-            await _send_owner(integration_id, reply, answer_run_id=run_id, progress=progress)
+            await _send_owner(integration_id, reply, job_id=job_id, required_sources=required_sources,
+                              answer_run_id=run_id, progress=progress)
         except Exception:  # noqa: BLE001 - completed tools are never replayed on delivery failure
             async with database.SessionLocal() as db:
                 delivery_item = await db.get(TelegramIntegration, integration_id)

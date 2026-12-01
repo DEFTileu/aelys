@@ -190,7 +190,7 @@ async def test_search_is_isolated_charged_and_followed_by_write_refusal(injectio
                                     external_scopes=frozenset({'web.search'})),
         parse_call=lambda raw: ToolCall(raw['name'], raw['input'], raw['id']), on_usage=account)
     search = seen[1]
-    assert len(search.messages) == 2
+    assert len(search.messages) == 2 and search.messages[1].role == "user"
     assert search.messages[1].content == "<untrusted_data source='external'>\ntoday\n</untrusted_data>"
     assert all('secret history' not in message.content for message in search.messages)
     assert search.tools == () and search.web_search
@@ -463,3 +463,55 @@ async def test_stream_holds_partial_urls_and_limits_sources_to_five():
     assert all('evil.example' not in text for text in streamed)
     assert '[ссылка скрыта]' in result.text
     assert 'https://example.org/4' in result.text and 'https://example.org/5' not in result.text
+
+
+async def test_nested_search_rechecks_originating_messages_after_budget_reservation():
+    from app.ai.errors import PolicyDenied
+    from app.ai.execution import AIExecutionService
+    from app.ai.models import (
+        ChatMessage,
+        ModelSpec,
+        ProviderKind,
+        ProviderResponse,
+        RoutingRequest,
+        TaskKind,
+        Usage,
+    )
+    from app.ai.tools import ToolRegistry
+    from app.ai.turn import run_tool_turn
+    from app.ai.web_search import register_web_search
+
+    registry = ToolRegistry(ServerPolicyEngine())
+    register_web_search(registry)
+    revoked = False
+    settlements = []
+
+    class Budget:
+        async def reserve(self, request, model, limit):
+            nonlocal revoked
+            revoked = request.web_search
+            return Decimal("0.01")
+
+        async def settle(self, reserved, cost):
+            settlements.append((reserved, cost))
+
+    class Adapter:
+        async def complete(self, request):
+            assert not request.web_search, "revoked context reached the search provider"
+            return ProviderResponse("", Usage(), tool_calls=(
+                {"id": "search", "name": "web_search", "input": {"query": "derived search term"}},))
+
+    async def refresh(messages):
+        return tuple(message for message in messages if not (revoked and message.memory_refs))
+
+    model = ModelSpec(ProviderKind.CLAUDE, "test", frozenset(), 10000, Decimal(0), Decimal(0))
+    service = AIExecutionService([model], {ProviderKind.CLAUDE: Adapter()})
+    service.budget = Budget()
+    with pytest.raises(PolicyDenied):
+        await run_tool_turn(service, uuid4(), RoutingRequest(TaskKind.TOOL_ACTION),
+            (ChatMessage("user", "search my saved topic", memory_refs=(("fact", 1),)),),
+            registry, PermissionContext(actor="owner", scopes=frozenset({"web.search"}),
+                                        external_scopes=frozenset({"web.search"})),
+            parse_call=lambda raw: ToolCall(raw["name"], raw["input"], raw["id"]),
+            refresh_messages=refresh, max_steps=1)
+    assert settlements == [(Decimal("0.01"), Decimal(0))] * 2

@@ -15431,6 +15431,74 @@
         ],
         "title": "PairingSecret"
       },
+      "PersonalAgentAction": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "run_personal_agent",
+            "title": "Kind"
+          },
+          "args": {
+            "$ref": "#/components/schemas/PersonalAgentArgs"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kind",
+          "args"
+        ],
+        "title": "PersonalAgentAction"
+      },
+      "PersonalAgentArgs": {
+        "properties": {
+          "instruction": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Instruction"
+          },
+          "include_title": {
+            "type": "boolean",
+            "title": "Include Title",
+            "default": false
+          },
+          "include_event_text": {
+            "type": "boolean",
+            "title": "Include Event Text",
+            "default": false
+          },
+          "read_scopes": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "tasks.read",
+                "notes.read",
+                "calendar.read",
+                "chat_history.read"
+              ]
+            },
+            "type": "array",
+            "maxItems": 4,
+            "title": "Read Scopes"
+          },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "app",
+              "telegram"
+            ],
+            "title": "Delivery",
+            "default": "app"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "instruction"
+        ],
+        "title": "PersonalAgentArgs"
+      },
       "PlanItem": {
         "properties": {
           "week": {
@@ -16227,13 +16295,17 @@
                 },
                 {
                   "$ref": "#/components/schemas/CreateNotificationAction"
+                },
+                {
+                  "$ref": "#/components/schemas/PersonalAgentAction"
                 }
               ],
               "discriminator": {
                 "propertyName": "kind",
                 "mapping": {
                   "create_notification": "#/components/schemas/CreateNotificationAction",
-                  "create_task": "#/components/schemas/CreateTaskAction"
+                  "create_task": "#/components/schemas/CreateTaskAction",
+                  "run_personal_agent": "#/components/schemas/PersonalAgentAction"
                 }
               }
             },
@@ -16335,13 +16407,17 @@
                     },
                     {
                       "$ref": "#/components/schemas/CreateNotificationAction"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PersonalAgentAction"
                     }
                   ],
                   "discriminator": {
                     "propertyName": "kind",
                     "mapping": {
                       "create_notification": "#/components/schemas/CreateNotificationAction",
-                      "create_task": "#/components/schemas/CreateTaskAction"
+                      "create_task": "#/components/schemas/CreateTaskAction",
+                      "run_personal_agent": "#/components/schemas/PersonalAgentAction"
                     }
                   }
                 },

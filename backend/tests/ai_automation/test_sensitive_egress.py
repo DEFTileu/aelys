@@ -300,3 +300,12 @@ async def test_legacy_model_identifier_cannot_disclose_sensitive_content():
     with pytest.raises(AIError) as failure:
         _ = [part async for part in provider.stream(model, [{"role": "user", "content": "hello"}])]
     assert failure.value.code == "SENSITIVE_DATA_BLOCKED"
+
+
+def test_complete_uuid_reference_and_adjacent_payment_number():
+    from app.ai.egress import SensitiveDataBlocked, ensure_safe_payload
+
+    reference = "7d62b931-7300-4825-9028-a257c236c883"
+    ensure_safe_payload({"note_id": reference})
+    with pytest.raises(SensitiveDataBlocked):
+        ensure_safe_payload(f"{reference} 4111 1111 1111 1111")

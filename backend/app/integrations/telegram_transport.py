@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Self
 
@@ -78,6 +79,15 @@ class TelegramError(Exception):
         self.retry_after = retry_after
         super().__init__(f"Telegram request failed ({code})")
 
+    def retry_send_at(self, instant: datetime) -> datetime | None:
+        """Only an explicit flood-limit rejection establishes that no message was accepted."""
+        if self.code != 429:
+            return None
+        try:
+            return instant + timedelta(seconds=max(1, self.retry_after if self.retry_after is not None else 30))
+        except OverflowError:
+            return datetime.max.replace(tzinfo=instant.tzinfo)
+
 
 class TelegramClient:
     def __init__(
@@ -133,15 +143,15 @@ class TelegramClient:
         if not isinstance(data, dict):
             raise TelegramError(status if status >= 300 else "invalid_response")
         if status < 200 or status >= 300 or data.get("ok") is False:
-            retry_after = None
-            params = data.get("parameters")
-            if status == 429 and isinstance(params, dict):
-                value = params.get("retry_after")
-                if type(value) is int and value >= 0:
-                    retry_after = value
             # Never trust arbitrary error_code values or descriptions from the provider.
             provider_code = data.get("error_code")
             code = status if status >= 300 else provider_code if type(provider_code) is int and 400 <= provider_code <= 599 else "api_error"
+            retry_after = None
+            params = data.get("parameters")
+            if code == 429 and isinstance(params, dict):
+                value = params.get("retry_after")
+                if type(value) is int and value >= 0:
+                    retry_after = value
             raise TelegramError(code, retry_after)
         if data.get("ok") is not True or "result" not in data:
             raise TelegramError("invalid_response")
@@ -155,6 +165,11 @@ class TelegramClient:
 
     async def get_me(self) -> dict[str, Any]:
         return await self._object("getMe", {})
+
+    async def get_private_chat(self, user_id: int) -> dict[str, Any]:
+        if type(user_id) is not int or user_id <= 0:
+            raise TelegramError("invalid_user_id")
+        return await self._object("getChat", {"chat_id": user_id})
 
     async def get_user_profile_photos(self, user_id: int) -> dict[str, Any]:
         if type(user_id) is not int or user_id <= 0:

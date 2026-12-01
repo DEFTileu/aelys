@@ -35,7 +35,7 @@ from app.integrations.telegram_models import (
     TelegramIntegration,
 )
 from app.integrations.telegram_secretary import (
-    build_system_prompt,
+    SYSTEM_PROMPT,
     validate_reply_audience,
 )
 from fastapi import HTTPException
@@ -154,7 +154,7 @@ async def generate_business_draft(
         if remaining <= 0:
             raise TelegramAIError("BUDGET_EXCEEDED")
         # Bound the history to the target message, excluding other owners and chats.
-        history = list((await db.execute(select(TelegramBusinessMessage).where(
+        scoped_messages = select(TelegramBusinessMessage).where(
             TelegramBusinessMessage.owner_id == integration.owner_id,
             TelegramBusinessMessage.integration_id == integration.id,
             TelegramBusinessMessage.business_connection_id == message.business_connection_id,
@@ -165,7 +165,10 @@ async def generate_business_draft(
                 (TelegramBusinessMessage.sent_at == message.sent_at)
                 & (TelegramBusinessMessage.telegram_message_id <= message.telegram_message_id)
             ),
-        ).order_by(TelegramBusinessMessage.sent_at.desc(), TelegramBusinessMessage.telegram_message_id.desc()).limit(12))).scalars())
+        )
+        history = list((await db.scalars(scoped_messages.order_by(
+            TelegramBusinessMessage.sent_at.desc(), TelegramBusinessMessage.telegram_message_id.desc(),
+        ).limit(12))).all())
         if not any(item.id == message.id for item in history):
             raise TelegramAIError("AI_UNAVAILABLE")
         # Only the unanswered incoming burst needs media bytes. Older media stays
@@ -204,7 +207,14 @@ async def generate_business_draft(
                 except HTTPException:
                     return _media_handoff("TELEGRAM_MEDIA_UNAVAILABLE")
                 attachments[item.id] = (MediaContent(mime, data, "telegram-photo"),)
-        turns: list[ChatMessage] = []
+        # A Telegram reply can point outside the twelve most recent turns.
+        # Resolve at generation time so edits and deletions apply to quotes too.
+        reply_ids = {item.reply_to_telegram_message_id for item in history if item.reply_to_telegram_message_id}
+        references = {}
+        if reply_ids:
+            targets = await db.scalars(scoped_messages.where(TelegramBusinessMessage.telegram_message_id.in_(reply_ids)))
+            references = {target.telegram_message_id: target for target in targets}
+        turns: list[tuple[ChatMessage, int]] = []
         for item in reversed(history):
             content = item.text
             kind = (item.media or {}).get("kind")
@@ -215,40 +225,56 @@ async def generate_business_draft(
             elif kind:
                 marker = f"[{kind} attached; " + ("content supplied below]" if item.id in attachments else "content unavailable in this turn]")
                 content = f"{marker}\n{content}" if content else marker
+            if item.direction == "owner" and not content:
+                content = "[content unavailable]"
             if item.reply_to_telegram_message_id:
-                content = f"[reply_to_message_id={item.reply_to_telegram_message_id}; reference only]\n{content}"
+                target = references.get(item.reply_to_telegram_message_id)
+                reference = "target unavailable"
+                if target and target.telegram_message_id < item.telegram_message_id and _utc(target.sent_at) <= _utc(item.sent_at):
+                    speaker = {"owner": "owner", "inbound": "contact", "outbound": "automatic reply"}[target.direction]
+                    excerpt = target.text[:512] + ("…" if len(target.text) > 512 else "")
+                    reference = f"{speaker}: " + (json.dumps(excerpt, ensure_ascii=False) if excerpt else "[content unavailable]")
+                content = f"[reply_to_message_id={item.reply_to_telegram_message_id}; {reference}]\n{content}"
             if content and item.direction != "inbound":
                 content = ("[owner manual reply] " if item.direction == "owner" else _AUTO_REPLY) + content
             if content:
-                turns.append(ChatMessage("user" if item.direction == "inbound" else "assistant", content, untrusted=True, media=attachments.get(item.id, ())))
+                turn = ChatMessage("user" if item.direction == "inbound" else "assistant", content, untrusted=True, media=attachments.get(item.id, ()))
+                turns.append((turn, len(content) - len(item.text or "")))
             # updated_at is a conservative upper bound on when a reply was saved;
             # without this check a reply sent after the target could leak backwards.
             if (item.id != message.id and item.direction == "inbound" and item.draft_status == "sent"
                     and item.draft_text and item.updated_at is not None
                     and _utc(item.updated_at) <= _utc(message.sent_at)):
-                turns.append(ChatMessage("assistant", _AUTO_REPLY + item.draft_text, untrusted=True))
+                turns.append((ChatMessage("assistant", _AUTO_REPLY + item.draft_text, untrusted=True), len(_AUTO_REPLY)))
         stickers = await _stickers(db, integration)
-        system = build_system_prompt(instructions, integration.owner_name)
-        if stickers:
-            system += "\nStickers you may attach (optional): " + ", ".join(f"{number} {sticker['emoji'] or ''}".rstrip() for number, sticker in enumerate(stickers, 1)) + ". Set sticker to the number or null. Use a sticker only when it fits the tone, never instead of needed information."
+        owner_context = {
+            "owner_name": " ".join((integration.owner_name or "").split())[:128] or None,
+            "instructions": instructions.strip(),
+            "stickers": {i: sticker["emoji"] for i, sticker in enumerate(stickers, 1)},
+        }
         if integration.status_text and integration.status_until and _utc(integration.status_until) > datetime.now(UTC):
-            system += "\nOwner status (approved for sharing with this customer): " + integration.status_text
-            system += "\nValid until: " + _utc(integration.status_until).isoformat()
-        available = 30000 - len(system)
+            owner_context["active_status"] = {"text": integration.status_text, "valid_until": _utc(integration.status_until).isoformat()}
+        context = ChatMessage("user", json.dumps(owner_context, ensure_ascii=False), untrusted=True)
+        available = 30000 - len(SYSTEM_PROMPT) - len(context.content)
         selected: list[ChatMessage] = []
         # Keep the most recent context, including at least part of the target.
-        for turn in reversed(turns):
-            if available <= 0:
+        for turn, prefix_length in reversed(turns):
+            # Keep speaker, reply reference and media markers together with their text.
+            if available < min(prefix_length + 1, len(turn.content)):
                 break
-            content = turn.content[-available:]
-            if content:
-                selected.append(ChatMessage(turn.role, content, untrusted=True, media=turn.media))
-                available -= len(content)
+            content = turn.content
+            if len(content) > available:
+                tail_length = available - prefix_length
+                content = content[:prefix_length] + content[-tail_length:]
+            selected.append(ChatMessage(turn.role, content, untrusted=True, media=turn.media))
+            available -= len(content)
         # A long newest message must not squeeze the image out of its context and
         # produce a confident text-only answer to an unseen attachment.
         if sum(bool(turn.media) for turn in selected) != len(attachments):
             return _media_handoff("BUSINESS_MEDIA_CONTEXT_LIMIT")
-        messages = (ChatMessage("system", system), *reversed(selected))
+        if not selected:
+            raise TelegramAIError("AI_UNAVAILABLE")
+        messages = (ChatMessage("system", SYSTEM_PROMPT), context, *reversed(selected))
         run_id = uuid4()
         started = datetime.now(UTC)
         result = await asyncio.wait_for(service.complete(run_id, request, messages, max_tokens=800, tools=()), timeout=60)

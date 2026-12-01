@@ -289,7 +289,6 @@ async def test_owner_without_marker_allows_web_search_and_blocks_personal_data(s
     await provider(sessions, integration_id)
     async with sessions() as db:
         integration = await db.get(TelegramIntegration, integration_id)
-        integration.bot_username = "aelys_ibot"
         db.add(Task(owner_id=integration.owner_id, title="Секретная личная задача"))
         await remember(db, integration.owner_id, "Личный факт: пароль от сейфа 9999", source="telegram")
         await db.commit()
@@ -345,7 +344,7 @@ async def test_owner_without_marker_allows_web_search_and_blocks_personal_data(s
         delivered.append((request.url.path, json.loads(request.content)))
         return httpx.Response(200, json={"ok": True, "result": True if request.url.path.endswith("/editMessageText") else {"inline_message_id": "guest-1"}})
 
-    fake.updates = [guest_update(10, "@aelys_ibot найди последние новости", query_id="gq-news")]
+    fake.updates = [guest_update(10, "@aelys_test_bot найди последние новости", query_id="gq-news")]
     await service.poll_once(integration_id, timeout=0)
     with monkeypatch.context() as mock:
         mock.setattr(service, "TelegramClient", lambda token: TelegramClient(token, httpx.MockTransport(telegram)))
@@ -379,7 +378,7 @@ async def test_owner_without_marker_allows_web_search_and_blocks_personal_data(s
 
     link_entities = [e for e in content["entities"] if e["type"] == "text_link"]
     assert len(link_entities) == 1
-    assert link_entities[0]["url"] == f"https://t.me/aelys_ibot?startapp=run__{job.run_id}"
+    assert link_entities[0]["url"] == f"https://t.me/aelys_test_bot?startapp=run__{job.run_id}"
     assert entity_text(content["text"], link_entities[0]) == TRACE_LABEL
 
 

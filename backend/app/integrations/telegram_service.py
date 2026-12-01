@@ -7,7 +7,7 @@ import logging
 import unicodedata
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from app.ai.crypto import decrypt_secret
@@ -44,7 +44,7 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
-def integer(value: Any) -> bool:
+def integer(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and abs(value) <= 2**52
 
 
@@ -138,7 +138,10 @@ async def purge_integration(db: AsyncSession, item: TelegramIntegration) -> None
     item.task_suggestions_enabled_at = None
     from .telegram_avatar import forget
     forget(item.id)
+    item.personal_conversation_id = None
     item.owner_name = None
+    from .telegram_models import TelegramAgentEnrollment
+    await db.execute(delete(TelegramAgentEnrollment).where(TelegramAgentEnrollment.integration_id == item.id))
     await db.execute(delete(TelegramBusinessCommand).where(TelegramBusinessCommand.integration_id == item.id))
     await db.execute(delete(TelegramGuestJob).where(TelegramGuestJob.integration_id == item.id))
     await db.execute(delete(TelegramChatSend).where(TelegramChatSend.integration_id == item.id))
@@ -189,9 +192,48 @@ async def verified_connection(db: AsyncSession, item: TelegramIntegration, clien
     return connection if connection and connection.enabled and connection.telegram_user_id == item.owner_telegram_id else None
 
 
-async def ingest_update(db: AsyncSession, item: TelegramIntegration, payload: dict[str, Any], client: TelegramClient) -> str | None:
+async def _cache_quoted_owner_turn(
+    db: AsyncSession, item: TelegramIntegration, reply: TelegramBusinessMessage, quoted_id: int, quoted: dict[str, Any],
+) -> None:
+    """Keep the original same-chat question when the bot only saw it inside a reply."""
+    sender = mapping(quoted.get("from"))
+    chat = mapping(quoted.get("chat"))
+    date = quoted.get("date")
+    text = quoted.get("text")
+    if quoted.get("message_id") != quoted_id or chat.get("type") != "private" or chat.get("id") != reply.chat_id:
+        return
+    if sender.get("id") != item.owner_telegram_id or sender.get("is_bot") or quoted.get("sender_business_bot"):
+        return
+    if any(quoted.get(key) for key in ("forward_origin", "forward_date", "forward_from", "forward_from_chat", "forward_sender_name")):
+        return
+    if not isinstance(text, str) or not text.strip() or len(text) > 4096:
+        return
+    if not integer(date) or not (now() - timedelta(days=7)).timestamp() <= date <= utc(reply.sent_at).timestamp():
+        return
+    existing = await db.scalar(select(TelegramBusinessMessage.id).where(
+        TelegramBusinessMessage.integration_id == item.id,
+        TelegramBusinessMessage.business_connection_id == reply.business_connection_id,
+        TelegramBusinessMessage.chat_id == reply.chat_id,
+        TelegramBusinessMessage.telegram_message_id == quoted_id,
+    ))
+    # Existing rows, including deletion tombstones, take precedence over the snapshot.
+    if existing is None:
+        db.add(TelegramBusinessMessage(
+            owner_id=item.owner_id, integration_id=item.id, business_connection_id=reply.business_connection_id,
+            chat_id=reply.chat_id, chat_title=reply.chat_title, telegram_message_id=quoted_id,
+            sender_id=item.owner_telegram_id, sent_at=datetime.fromtimestamp(date, UTC), text=text, direction="owner",
+        ))
+
+
+async def ingest_update(
+    db: AsyncSession, item: TelegramIntegration, payload: dict[str, Any], client: TelegramClient,
+    *, owner_names: dict[int, set[str]] | None = None,
+) -> str | None:
     """No raw update/body is persisted. Receipt + cursor commit with domain data."""
     from .telegram_task_suggestions import invalidate_suggestions, lock_integration
+    from .telegram_trigger_events import enqueue_telegram_events
+    if owner_names is None:
+        owner_names = {}
     connection_raw = payload.get("business_connection")
     if isinstance(connection_raw, dict):
         await accept_connection(db, item, connection_raw)
@@ -205,6 +247,8 @@ async def ingest_update(db: AsyncSession, item: TelegramIntegration, payload: di
     if (isinstance(payload.get("my_chat_member"), dict) or isinstance(payload.get("edited_message"), dict)
             or mapping(mapping(ordinary).get("chat")).get("type") in {"group", "supergroup"}):
         from .telegram_group import ingest_group_update
+        if isinstance(ordinary, dict):
+            await enqueue_telegram_events(db, item, ordinary, client, owner_names)
         return await ingest_group_update(db, item, payload)
     if isinstance(ordinary, dict):
         text = ordinary.get("text", "")
@@ -276,20 +320,6 @@ async def ingest_update(db: AsyncSession, item: TelegramIntegration, payload: di
     if chat["id"] == item.bot_id or sender.get("is_bot") or raw.get("sender_business_bot"):
         return None
     direction = "owner" if sender["id"] == item.owner_telegram_id else "inbound"
-    from .telegram_business_media import parse_business_media
-    media = parse_business_media(raw)
-    media_metadata = json.dumps(asdict(media),separators=(',',':')) if media is not None else None
-    reply_id = mapping(raw.get("reply_to_message")).get("message_id")
-    reply_id = reply_id if isinstance(reply_id,int) and integer(reply_id) and reply_id > 0 else None
-    text = raw.get("text")
-    if media is not None and (not isinstance(text,str) or not text.strip()):
-        caption = raw.get("caption")
-        text = caption if isinstance(caption,str) and len(caption)<=4096 else ""
-    forwarded = raw.get("forward_origin") or raw.get("forward_from") or raw.get("forward_from_chat")
-    if direction == "owner" and (forwarded or not isinstance(text, str) or not text.strip()):
-        text = ""
-    elif forwarded or not isinstance(text, str) or (not text.strip() and media is None) or len(text) > 4096:
-        return None
     if direction == "inbound" and sender["id"] != chat["id"]:
         return None
     try:
@@ -299,6 +329,27 @@ async def ingest_update(db: AsyncSession, item: TelegramIntegration, payload: di
     if sent_at > now() + timedelta(minutes=5) or sent_at < now() - timedelta(days=7):
         return None
     stored = (await db.execute(select(TelegramBusinessMessage).where(TelegramBusinessMessage.integration_id == item.id, TelegramBusinessMessage.business_connection_id == connection_id, TelegramBusinessMessage.chat_id == chat["id"], TelegramBusinessMessage.telegram_message_id == raw["message_id"]))).scalar_one_or_none()
+    if stored is None and direction == "inbound" and "business_message" in payload:
+        await enqueue_telegram_events(db, item, raw, client, owner_names, connection_id=connection_id)
+    from .telegram_business_media import parse_business_media
+    media = parse_business_media(raw)
+    media_metadata = json.dumps(asdict(media),separators=(',',':')) if media is not None else None
+    quoted = mapping(raw.get("reply_to_message"))
+    reply_id = quoted.get("message_id")
+    if (not integer(reply_id) or not 0 < reply_id < raw["message_id"]
+            or mapping(quoted.get("chat")).get("id", chat["id"]) != chat["id"]
+            or quoted.get("business_connection_id", connection_id) != connection_id):
+        reply_id = None
+    native_reply_id = reply_id
+    text = raw.get("text")
+    if media is not None and (not isinstance(text,str) or not text.strip()):
+        caption = raw.get("caption")
+        text = caption if isinstance(caption,str) and len(caption)<=4096 else ""
+    forwarded = raw.get("forward_origin") or raw.get("forward_from") or raw.get("forward_from_chat")
+    if direction == "owner" and (forwarded or not isinstance(text, str) or not text.strip()):
+        text = ""
+    elif forwarded or not isinstance(text, str) or (not text.strip() and media is None) or len(text) > 4096:
+        return None
     if stored:
         if direction == "owner" and payload.get("edited_business_message"):
             await db.execute(update(TelegramBusinessCommand).where(
@@ -325,6 +376,8 @@ async def ingest_update(db: AsyncSession, item: TelegramIntegration, payload: di
             from .telegram_task_suggestions import DAILY_LIMIT, daily_attempts
             stored.task_suggestion_state = ('skipped_limit' if await daily_attempts(db, item.id, now()) >= DAILY_LIMIT else 'queued')
     await db.flush()
+    if direction == "inbound" and native_reply_id is not None:
+        await _cache_quoted_owner_turn(db, item, stored, native_reply_id, quoted)
     if direction == "owner" and not forwarded and not payload.get("edited_business_message"):
         from .telegram_commands import enqueue_command
         await enqueue_command(db, item, stored, raw)
@@ -354,9 +407,13 @@ async def poll_once(integration_id: str, *, timeout: int = 20) -> int | None:
                 identity = await client.get_me()
                 if identity.get("id") != item.bot_id:
                     raise TelegramError("identity_mismatch")
+                username = identity.get("username")
+                if isinstance(username, str) and len(username) <= 64:
+                    item.bot_username = username
                 item.business_capable = identity.get("can_connect_to_business") is True
                 await db.commit()
                 updates = await client.get_updates(offset, timeout)
+                owner_names: dict[int, set[str]] = {}
                 processed = 0
                 for payload in sorted(updates, key=lambda raw: raw["update_id"] if integer(raw.get("update_id")) else -1):
                     update_id = payload.get("update_id", -1)
@@ -369,7 +426,7 @@ async def poll_once(integration_id: str, *, timeout: int = 20) -> int | None:
                         continue
                     response_text = None
                     if await db.get(TelegramUpdateReceipt, (item.id, update_id)) is None:
-                        response_text = await ingest_update(db, item, payload, client)
+                        response_text = await ingest_update(db, item, payload, client, owner_names=owner_names)
                         db.add(TelegramUpdateReceipt(integration_id=item.id, update_id=update_id))
                     cursor_claim = await db.execute(update(TelegramIntegration).where(TelegramIntegration.id == integration_id, TelegramIntegration.lease_owner == lease, TelegramIntegration.encrypted_token == original_token, TelegramIntegration.enabled.is_(True)).values(last_update_id=update_id, last_polled_at=now(), last_error_code=None, lease_expires_at=now() + timedelta(seconds=120)))
                     if int(getattr(cursor_claim, "rowcount", 0) or 0) != 1:
@@ -411,13 +468,18 @@ async def poll_once(integration_id: str, *, timeout: int = 20) -> int | None:
 
 
 async def check_automatic_reply_current(db: AsyncSession, item: TelegramIntegration, message: TelegramBusinessMessage) -> None:
+    later_message = or_(
+        TelegramBusinessMessage.sent_at > message.sent_at,
+        (TelegramBusinessMessage.sent_at == message.sent_at)
+        & (TelegramBusinessMessage.telegram_message_id > message.telegram_message_id),
+    )
     human = (await db.execute(select(TelegramBusinessMessage.id).where(
         TelegramBusinessMessage.integration_id == item.id,
         TelegramBusinessMessage.business_connection_id == message.business_connection_id,
         TelegramBusinessMessage.chat_id == message.chat_id,
         # Deleted human messages still mean the owner already answered.
         TelegramBusinessMessage.direction == "owner",
-        TelegramBusinessMessage.sent_at >= message.sent_at,
+        later_message,
     ).limit(1))).first()
     manual_claim = (await db.execute(select(TelegramChatSend.id).where(
         TelegramChatSend.integration_id == item.id, TelegramChatSend.business_connection_id == message.business_connection_id,
@@ -431,9 +493,7 @@ async def check_automatic_reply_current(db: AsyncSession, item: TelegramIntegrat
         TelegramBusinessMessage.business_connection_id == message.business_connection_id,
         TelegramBusinessMessage.chat_id == message.chat_id,
         TelegramBusinessMessage.direction == "inbound", TelegramBusinessMessage.deleted_at.is_(None),
-        or_(TelegramBusinessMessage.sent_at > message.sent_at,
-            (TelegramBusinessMessage.sent_at == message.sent_at) &
-            (TelegramBusinessMessage.telegram_message_id > message.telegram_message_id)),
+        later_message,
     ).limit(1))).first()
     if newer:
         raise error(409, "NEWER_MESSAGE_EXISTS", "Есть более новое входящее сообщение.")
@@ -708,6 +768,8 @@ async def poll_integration_safely(integration_id: str) -> bool:
         await auto_reply_once(integration_id)
         from .telegram_reminders import deliver_telegram_reminders
         await deliver_telegram_reminders(integration_id)
+        from .telegram_agent_delivery import deliver_agent_replies
+        await deliver_agent_replies(integration_id)
         await digest_once(integration_id)
         from .telegram_personal_dialogue import personal_iteration
         await personal_iteration(integration_id)

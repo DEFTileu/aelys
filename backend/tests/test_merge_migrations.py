@@ -100,3 +100,31 @@ def test_upgrade_from_each_branch_preserves_existing_data(tmp_path: Path, branch
         assert "events" in columns(engine, "agent_session_index")
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(("branch", "existing_table", "missing_table"), [
+    ("0067_telegram_groups", "telegram_groups", "owner_alarms"),
+    ("0064_agent_delivery", "owner_alarms", "telegram_groups"),
+])
+def test_personal_agent_merge_preserves_both_upgrade_paths(tmp_path, branch, existing_table, missing_table):
+    database = tmp_path / "agent-merge.db"
+    alembic(database, "upgrade", "head")
+    alembic(database, "downgrade", "0060_companion_weather")
+    alembic(database, "upgrade", branch)
+    engine = sa.create_engine(f"sqlite:///{database}", poolclass=sa.pool.NullPool)
+    try:
+        assert sa.inspect(engine).has_table(existing_table)
+        assert not sa.inspect(engine).has_table(missing_table)
+        with engine.begin() as connection:
+            assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == branch
+            connection.execute(sa.text("INSERT INTO users (id, created_at, settings_json) "
+                                       "VALUES ('existing-owner', CURRENT_TIMESTAMP, '{}')"))
+        alembic(database, "upgrade", "head")
+        alembic(database, "check")
+        assert sa.inspect(engine).has_table(existing_table)
+        assert sa.inspect(engine).has_table(missing_table)
+        with engine.connect() as connection:
+            assert connection.scalars(sa.text("SELECT version_num FROM alembic_version")).all() == [HEAD]
+            assert connection.scalar(sa.text("SELECT id FROM users WHERE id='existing-owner'")) == "existing-owner"
+    finally:
+        engine.dispose()

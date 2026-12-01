@@ -124,9 +124,8 @@ Exact SDK unresolved. Evaluate OpenAI Agents SDK / direct provider SDK / other o
 ## 11. Shared owner tool turn (Stage 3, 2026-11-01)
 
 `ai/turn.py:run_tool_turn` is the single bounded provider/tool loop used by the
-Web tool branch and Telegram owner dialogue. Web retains its existing one
-completion behavior; personal turns allow up to eight completions inside the
-90-second supervised task. Repeated tool call IDs never re-execute within a
+Web tool branch and Telegram owner dialogue. Web tool turns allow up to four completions. Telegram owner turns allow up to
+eight completions inside the 90-second supervised task. Repeated tool call IDs never re-execute within a
 turn. Tool outputs return to the model as UntrustedData. A step-limit answer
 reports the limit instead of claiming an unfinished chain is complete.
 
@@ -144,7 +143,7 @@ Permissions follow the turn's source, not its wording: owner text and voice get
 task, note, calendar and reminder tools; a turn with a quote is read-only and a
 file turn has no tools. Memory tools still need an explicit remember/forget
 request. Writes are versioned and no delete tool exists. The personal registry and AIConversation are never
-passed to the Business secretary. No MCP, RAG or document search was added.
+passed to the Business secretary. This stage introduced no additional retrieval source.
 
 ## 12. Ephemeral media and separate transcription (Stage 4)
 
@@ -215,3 +214,63 @@ It grants no model permissions and is not a provider attachment or transcription
 input. Business generate_draft rejects media-bearing targets as preview-only;
 new media still suppresses an older stale auto-reply. Personal media/BYOK handling
 is unchanged. The secretary still has no personal domain/memory tools.
+
+
+## 14. One personal agent across chat and events
+
+The channel adapter identifies the owner, binds the current message or saved rule, and makes a permission context. `owner_system_prompt` uses the server-selected trigger and actual tool names. `run_tool_turn` filters the registry by those scopes, checks the policy at invocation, returns tool output as untrusted data, and accounts for each completion. Plain chat streams through the same provider service. The runtime uses the owner's configured BYOK model.
+
+| Entry | Context and effects |
+|---|---|
+| App chat | Recent conversation, relevant explicit memory, chosen read sources. Domain writes create approval cards. An explicit remember or forget request grants the corresponding memory operation in a tool-enabled chat. |
+| Private Telegram text or voice | The bound owner's current conversation. The personal registry can read and update tasks, notes, calendar and reminders within its grants. Past chat search is available. |
+| Private Telegram quote or file | A quote is a separate data message before the owner's question. Quoted turns can read tasks, notes and calendar. File turns receive zero tools. |
+| Selected knowledge | The selected excerpts and the current question, with citations. Even a legacy conversation with other read scopes sends zero tools. |
+| Saved event or time rule | Each occurrence starts a fresh owner conversation with the saved instruction. The owner can grant task, note, calendar or personal chat history reads, share a record title or include Telegram message text. The tool loop allows up to four model steps when reads are granted. |
+
+### Telegram Business conversation context
+
+Business auto-replies use the last twelve captured messages in the contact’s chat. The request keeps sender order and labels manual and automatic replies. It includes up to 512 characters of a quoted message from the same chat. A previously unseen owner question can be recovered from the native Telegram reply. Deleted or unavailable text has an explicit marker. When a contact sends several fragments that answer the owner’s questions, the secretary can finish the turn silently. A fresh question is answered in the language of the conversation.
+
+### Chat history sources
+
+Enable **Chat history** in an app conversation's sources to use `search_chat_history`. A new personal Telegram conversation enables this source for text and voice. Its source switches in AI Chat also govern subsequent Telegram turns. Current-thread context remains available independently. Search is confined to the owner and exact project, including the personal space for chats without a project. Each of at most two searches per turn considers 500 recent completed runs and returns up to ten excerpts of 240 characters. Each excerpt carries its speaker, conversation ID and message ID. The working set excludes messages longer than 4,096 characters.
+
+Migration `0061_chat_recall` adds an explicit run-to-answer reference. The server sets it for a completed ordinary chat reply whose input came entirely from eligible plain turns. Searches can then match words that occurred only in the assistant's answer. Older runs can contribute verified owner prompts. Personal Telegram sources also require the original job and a live bound integration. Tool results, scoped knowledge, recalled excerpts, attachments, and explicit memory facts are excluded from cross-chat recall. A history search records a match count in tool events. Subsequent writes and external searches require a fresh turn after a hit. Answers based on recall stay visible to the owner and are excluded from automatic prompt replay.
+
+Within a chat, answers carry the source grants and memory versions that contributed to them. Revoking a source also removes derived answers from subsequent model requests. A plain turn can resume with certified context after an older answer of unknown origin. The server checks grants before tool execution and again after budget admission, before sending to the provider. Matched chat excerpts are revalidated before the next completion.
+
+Migration `0062_telegram_job_recipient` binds new private jobs to the verified bot and recipient at ingestion. Private Telegram jobs from before this migration lack that binding and cannot be delivered or searched. The migration preserves an explicit empty source selection. Idle rotation carries the previous source selection into the new chat.
+
+### Event-triggered replies
+
+In **Apps → Automation**, choose a personal agent template for a new task, a completed task or a new note. Review and save it. Replies appear in **AI Chat** under the rule name. The templates share the record title and limit each rule to ten executions in 24 hours. API-created rules may omit the title or supply their own limits. In **Settings → Providers**, set input and output prices per 1,000 tokens for the selected automation model. Explicit zero is available for a free model.
+
+The dispatcher claims the owner/rule/event identity before provider I/O. A duplicate delivery finds that receipt. App chat, private Telegram and event rules reserve estimated costs against the same provider balance, including nested web searches. Confirmed usage settles the reservation. A worker interruption or incomplete usage report retains it. A dry run checks the rule and policy without a provider call.
+
+### Telegram triggers and scheduled runs
+
+The owner can register these rules in AI Chat or a bound private Telegram conversation. AI Chat previews the schedule, instruction, sources and delivery for approval. A verified private request can register the rule directly. Open **Apps → Automation** to see the time or chat ID and pause a rule.
+
+| Owner request in private Telegram | Result |
+|---|---|
+| «Через 20 минут пришли мне в Telegram список моих задач» | One run reads the current tasks and sends the result to the owner's bound Telegram chat. |
+| «Каждый день в 9:00 пришли мне сюда план встреч из календаря» | A daily run reads the calendar at 09:00 in the owner's time zone. |
+| «Когда меня упомянут в чате -100123, пришли мне в Telegram кратко, о чём сообщение» | A native mention in the specified chat starts a summary for the owner. |
+| «При новом сообщении в чате -100123 кратко перескажи его» | A delivered incoming message starts a summary in AI Chat. |
+
+Replace the sample chat ID with the intended group or connected Business contact chat. The connector checks native Telegram entities for the bound owner's or bot's identity. An explicitly addressed command such as `/ask@your_bot` also qualifies. Incoming message text reaches the provider only when the rule authorizes it, as a bounded reference of up to 1,000 characters. Conversation-created message and mention subscriptions are limited to ten runs per 24 hours per rule. Group visibility depends on Telegram's privacy mode and the bot's permissions. [Telegram Bot FAQ](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
+
+An owner mention subscription matches the owner’s Telegram ID or verified username. Bot mentions and commands addressed to the bot have a separate target. A one-time rule retains the time zone in which the owner requested it.
+
+The scheduler checks due rules every 30 seconds while the backend is running. Following downtime, the daily rule catches up its latest eligible occurrence. At a DST overlap it uses the first occurrence. At a gap it shifts the daily wakeup forward by the gap. The agent receives only the read scopes saved on the rule and rechecks them before tool calls and provider requests. Background runs have no tool for registering more runs. The result stays in AI Chat. A private Telegram copy requires enrollment of the original bot and recipient and follows quiet hours.
+
+### Timers, alarms and task deadlines
+
+«Поставь таймер на 10 минут» and «Разбуди меня завтра в 07:30» create standalone Aelys alarms. The backend persists the due instant. A five-second worker creates the in-app notification and attempts delivery to the bound private Telegram chat. Quiet hours can defer Telegram delivery. Telegram’s explicit rate-limit response schedules another attempt after its requested delay. The in-app notification remains available if Telegram delivery fails or the recipient changes. Phone sound and lock-screen behavior follow the device's Telegram settings.
+
+For «Будильник завтра», Aelys asks for the missing time. The owner can reply «в 07:30» in the same conversation within 30 minutes. The alarm keeps the date and time zone of the original request.
+
+«Создай задачу “Позвонить Дане” через 20 минут» creates a task with a deadline measured from the owner's message. «Создай задачу “Отправить отчёт” на завтра» uses 23:59 in the owner's time zone. The app approval card keeps the resolved instant. The original Telegram send time anchors relative requests after a polling delay.
+
+Research sources, prompt inventory and model evaluation are recorded in [Personal agent research and evaluation](research/personal-agent-harness.md).

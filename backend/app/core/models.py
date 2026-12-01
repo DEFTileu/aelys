@@ -278,6 +278,7 @@ class AIConversation(Owned):
     project_id: Mapped[str | None] = mapped_column(String(36)); title: Mapped[str] = mapped_column(String(300), default="Conversation"); tool_scope_json: Mapped[dict] = mapped_column(JSON, default=dict); pinned: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 class AIMessage(Base):
     __tablename__ = "ai_messages"
+    __table_args__ = (Index("ix_ai_messages_chat_role_time", "conversation_id", "role", "created_at"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid); conversation_id: Mapped[str] = mapped_column(String(36), ForeignKey("ai_conversations.id")); role: Mapped[str] = mapped_column(String(20)); content: Mapped[str] = mapped_column(Text); source_refs_json: Mapped[list] = mapped_column(JSON, default=list); created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     feedback: Mapped[str | None] = mapped_column(String(4), nullable=True); attachments_json: Mapped[list] = mapped_column(JSON, default=list)
     steps_json: Mapped[list] = mapped_column(JSON, default=list, server_default="[]", nullable=False)
@@ -297,8 +298,13 @@ class AIAttachment(Owned):
     mime_type: Mapped[str | None] = mapped_column(String(50), nullable=True); data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
 class AIRun(Owned):
     __tablename__ = "ai_runs"
+    recallable_reply_id: Mapped[str | None] = mapped_column(ForeignKey("ai_messages.id", name="fk_ai_runs_recallable_reply"), index=True)
     conversation_id: Mapped[str] = mapped_column(String(36), ForeignKey("ai_conversations.id")); prompt_message_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ai_messages.id"), nullable=True); provider_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ai_providers.id"), nullable=True); provider: Mapped[str] = mapped_column(String(50)); model: Mapped[str] = mapped_column(String(150)); status: Mapped[str] = mapped_column(String(30), default="queued"); idempotency_key: Mapped[str | None] = mapped_column(String(150), nullable=True); request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True); tool_scope_json: Mapped[dict] = mapped_column(JSON, default=dict); token_counts: Mapped[dict] = mapped_column(JSON, default=dict); cost_estimate: Mapped[Decimal] = mapped_column(Numeric(20,8), default=Decimal(0)); started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True)); completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (Index("ix_ai_run_owner_idempotency", "owner_id", "idempotency_key", unique=True),)
+    __table_args__ = (
+        Index("ix_ai_run_owner_idempotency", "owner_id", "idempotency_key", unique=True),
+        Index("ix_ai_runs_owner_completed", "owner_id", "completed_at", "id"),
+        Index("ix_ai_runs_prompt_message", "prompt_message_id"),
+    )
 
 class AIRunEvent(Base):
     __tablename__ = "ai_run_events"
@@ -336,6 +342,21 @@ class ActivityEvent(Owned):
     __tablename__ = "activity_events"
     __table_args__ = (Index("ix_activity_owner_occurred", "owner_id", "occurred_at"),)
     resource_id: Mapped[str | None] = mapped_column(String(36)); event_kind: Mapped[str] = mapped_column(String(80)); actor_kind: Mapped[str] = mapped_column(String(30)); actor_id: Mapped[str | None] = mapped_column(String(36)); occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now); non_sensitive_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
+class OwnerAlarm(Base):
+    __tablename__ = "owner_alarms"
+    __table_args__ = (Index("ix_owner_alarms_pending_due", "notified", "notify_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    kind: Mapped[str] = mapped_column(String(10))
+    title: Mapped[str] = mapped_column(String(300))
+    notify_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    notified: Mapped[bool] = mapped_column(Boolean, default=False)
+    telegram_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    integration_id: Mapped[str | None] = mapped_column(String(36))
+    recipient_id: Mapped[int | None] = mapped_column(BigInteger)
+    bot_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
 class Notification(Owned):
     __tablename__ = "notifications"
     __table_args__ = (Index("ix_notifications_owner_created_live", "owner_id", "created_at", sqlite_where=text("deleted_at IS NULL"), postgresql_where=text("deleted_at IS NULL")),)

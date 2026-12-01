@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from app.core.models import AIAction
+from app.core.models import AIAction, AIRun
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import update
@@ -53,7 +53,12 @@ async def approve_action(db: AsyncSession, owner_id: str, action_id: str) -> AIA
             await db.rollback()
             raise
     from .personal_tools import personal_tool_registry
-    registry = personal_tool_registry(db, owner_id, action.id)
+    registry = personal_tool_registry(db, owner_id, action.id, allow_alarm=action.tool == "create_alarm" and action.source_kind is None, approval=True)
+    from .owner_trigger_tools import TOOL, register_owner_trigger
+    if action.tool == TOOL and action.source_kind is None and action.message_id:
+        run = await db.get_one(AIRun, action.run_id)
+        if run.prompt_message_id:
+            register_owner_trigger(registry, db, owner_id, run.prompt_message_id)
     call = ToolCall(action.tool, action.arguments_json or {}, action.id)
     project_id = (action.arguments_json or {}).get('project_id')
     try:

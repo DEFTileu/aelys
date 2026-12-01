@@ -24,13 +24,15 @@ async def test_methods_and_payloads(caplog):
             assert await client.get_updates(42) == []
             assert await client.get_business_connection("bc") == {"id": 1}
             assert await client.send_message(7, "hello", business_connection_id="bc", reply_to_message_id=9) == {"id": 1}
-    assert [r.url.path for r in requests] == [f"/bot{TOKEN}/{name}" for name in ("getMe", "getWebhookInfo", "getUpdates", "getBusinessConnection", "sendMessage")]
+            assert await client.get_private_chat(123) == {"id": 1}
+    assert [r.url.path for r in requests] == [f"/bot{TOKEN}/{name}" for name in ("getMe", "getWebhookInfo", "getUpdates", "getBusinessConnection", "sendMessage", "getChat")]
     assert all(r.method == "POST" and r.url.host == "api.telegram.org" and r.url.scheme == "https" for r in requests)
     bodies = [json.loads(r.content) for r in requests]
     assert bodies[:2] == [{}, {}]
     assert bodies[2] == {"offset": 42, "timeout": 20, "allowed_updates": ["message", "edited_message", "my_chat_member", "guest_message", "business_connection", "business_message", "edited_business_message", "deleted_business_messages", "callback_query"]}
     assert bodies[3] == {"business_connection_id": "bc"}
     assert bodies[4] == {"chat_id": 7, "text": "hello", "business_connection_id": "bc", "reply_parameters": {"message_id": 9}, "link_preview_options": {"is_disabled": True}}
+    assert bodies[5] == {"chat_id": 123}
     assert TOKEN not in caplog.text
     assert "hello" not in caplog.text
 
@@ -173,8 +175,9 @@ async def test_sanitized_invalid_responses(status, body, code):
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_and_transport_exception_redaction():
-    async with TelegramClient(TOKEN, httpx.MockTransport(lambda _: httpx.Response(429, json={"ok": False, "description": TOKEN, "parameters": {"retry_after": 8}}))) as client:
+@pytest.mark.parametrize("status", [200, 429])
+async def test_rate_limit_and_transport_exception_redaction(status):
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda _: httpx.Response(status, json={"ok": False, "error_code": 429, "description": TOKEN, "parameters": {"retry_after": 8}}))) as client:
         with pytest.raises(TelegramError) as exc:
             await client.get_me()
         assert (exc.value.code, exc.value.retry_after) == (429, 8)

@@ -601,7 +601,7 @@ export interface ConversationIn {
   readonly title?: string;
 }
 /** Read scopes a chat can grant to Aelys (stored in tool_scope_json.scopes). */
-export type AIReadScope = "tasks.read" | "calendar.read" | "notes.read" | "knowledge.read";
+export type AIReadScope = "tasks.read" | "calendar.read" | "notes.read" | "knowledge.read" | "chat_history.read";
 export interface AIUsage { readonly input_tokens: number; readonly output_tokens: number; readonly estimated_cost: number | string }
 export interface AICapabilities { readonly conversation_create_idempotency: boolean }
 export interface AIConversation extends ConversationIn {
@@ -625,7 +625,7 @@ export type AIFeedback = "up" | "down" | null;
 /** A tool step the agent took for an answer, kept so it still shows after a reload. */
 export interface AIRunStep { readonly id: string; readonly label: string; readonly detail?: string; readonly source?: string }
 export interface AIMessage extends AIMessageIn {
-  readonly source_refs_json?: readonly KnowledgeSource[];
+  readonly source_refs_json?: readonly (KnowledgeSource | { readonly kind: string } | { readonly untrusted: boolean })[];
   readonly steps?: readonly AIRunStep[];
   readonly attachments?: readonly { readonly name: string; readonly size: number }[];
   readonly feedback?: AIFeedback;

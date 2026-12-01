@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from app.ai.chat_support import DEFAULT_SCOPES
 from app.ai.errors import PolicyDenied
 from app.ai.models import PermissionContext, ToolCall
 from app.ai.policy import ServerPolicyEngine
-from app.core.models import TaskReminder
+from app.core.models import AIConversation, TaskReminder
 from app.domains import capture
 from app.domains.briefings import build_agenda, format_agenda
 from app.domains.recurrence import utc
@@ -19,6 +20,14 @@ from .telegram_models import TelegramIntegration
 HELP = '/task <заголовок>\\n<описание>\n/note <заголовок>\\n<текст>\n/today\n/remind 18:00 <текст>\n/busy 18:00 <статус>\n/free\n/new\n/remember <факт>\n/forget <ID или текст>\n/memory\n/task_suggestions [status|on <chat_id>|off]\n/errors\n/help'
 REMIND_HELP = 'Пример: /remind 18:00 Позвонить, /remind 2026-11-05 18:00 Встреча или /remind 2h Проверить. Укажите будущее время и текст до 300 символов.'
 BUSY_HELP = 'Пример: /busy 18:00 занят. Время HH:MM, текст от 1 до 200 символов.'
+
+
+TELEGRAM_DEFAULT_SOURCES = frozenset((*DEFAULT_SCOPES, 'chat_history.read', 'web.search'))
+
+
+def new_owner_conversation(owner_id: str) -> AIConversation:
+    return AIConversation(owner_id=owner_id, title='Telegram assistant',
+                          tool_scope_json={'scopes': sorted(TELEGRAM_DEFAULT_SOURCES)})
 
 
 @dataclass(frozen=True)
@@ -50,13 +59,14 @@ async def handle_owner_message(db: AsyncSession, item: TelegramIntegration, text
             connection = await db.connection()
             # Legacy sqlite transaction control does not BEGIN for SELECT.
             # A first SAVEPOINT would therefore commit on RELEASE. Establish
-            # the physical caller transaction before creating the savepoint.
+            # the writer transaction before reading. The receipt and cursor
+            # will be written even for a read-only command.
             def begin_sqlite(sync) -> None:
                 driver = sync.connection.driver_connection
                 if driver is None:
                     raise RuntimeError('SQLite connection unavailable')
                 if not driver.in_transaction:
-                    sync.exec_driver_sql('BEGIN')
+                    sync.exec_driver_sql('BEGIN IMMEDIATE')
             await connection.run_sync(begin_sqlite)
         async with db.begin_nested():
             if command == '/errors':
@@ -92,9 +102,8 @@ async def handle_owner_message(db: AsyncSession, item: TelegramIntegration, text
                     lines.append(line)
                 return '\n'.join(lines)
             if command == '/new':
-                from app.core.models import AIConversation
                 authorize(item, 'ai.personal.write')
-                conversation = AIConversation(owner_id=item.owner_id, title='Telegram assistant')
+                conversation = new_owner_conversation(item.owner_id)
                 db.add(conversation)
                 await db.flush()
                 item.personal_conversation_id = conversation.id

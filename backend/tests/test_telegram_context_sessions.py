@@ -26,7 +26,8 @@ async def test_followup_uses_same_session_and_previous_answer_without_personal_t
     await run_command(integration_id)
     rows = await jobs(sessions)
     assert rows[0].session_id and rows[0].session_id == rows[1].session_id
-    assert any(m.role == 'assistant' and 'Elasticsearch' in m.content for m in calls[1][0])
+    assert any(m.role == 'assistant' and m.untrusted and 'Elasticsearch' in m.content for m in calls[1][0])
+    assert any(m.role == 'user' and m.untrusted and 'что такое Elasticsearch' in m.content for m in calls[1][0])
     assert not calls[1][1]['tools']
     async with sessions() as db:
         stored = (await db.execute(text('SELECT answer FROM telegram_business_commands LIMIT 1'))).scalar_one()
