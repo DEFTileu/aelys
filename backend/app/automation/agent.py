@@ -10,6 +10,7 @@ from uuid import UUID
 
 from app.ai import api as ai_api
 from app.ai.budget import ProviderBudget
+from app.ai.calendar_tools import register_free_time
 from app.ai.chat_history_tools import register_chat_history
 from app.ai.chat_support import history_source_refs, owner_timezone
 from app.ai.crypto import decrypt_secret
@@ -144,6 +145,8 @@ async def run_agent(
     registry = ToolRegistry(ServerPolicyEngine())
     if scopes:
         registry = personal_tool_registry(db, rule.owner_id, execution.id, timezone=timezone)
+        if "calendar.read" in scopes:
+            register_free_time(registry, db, rule.owner_id)
         if "chat_history.read" in scopes:
             register_chat_history(registry, db, rule.owner_id, conversation.id, message.id)
     tool_names = tuple(schema["name"] for schema in registry.schemas(scopes))

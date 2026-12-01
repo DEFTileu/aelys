@@ -51,6 +51,7 @@ TOOL_LABELS = {
     "read_note": "Чтение заметки",
     "create_note": "Создание заметки",
     "read_calendar": "Чтение календаря",
+    "find_free_time": "Поиск свободного времени",
     "create_event": "Создание события",
     "create_reminder": "Создание напоминания",
     "search_knowledge": "Поиск по базе знаний",

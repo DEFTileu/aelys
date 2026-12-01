@@ -342,10 +342,10 @@ def system_prompt(timezone: str, *, tools: bool, channel: str = "app", public_to
 
 
 _SOURCE = {"list_tasks": "tasks", "create_task": "tasks", "update_task": "tasks", "complete_task": "tasks",
-           "create_reminder": "tasks", "read_calendar": "calendar", "create_event": "calendar",
+           "create_reminder": "tasks", "read_calendar": "calendar", "find_free_time": "calendar", "create_event": "calendar",
            "read_note": "notes", "create_note": "notes", "search_notes": "notes",
            "search_knowledge": "knowledge", "search_chat_history": "history"}
-_LABEL = {"list_tasks": "Read your tasks", "read_calendar": "Read your calendar", "read_note": "Read a note",
+_LABEL = {"list_tasks": "Read your tasks", "read_calendar": "Read your calendar", "find_free_time": "Checked calendar availability", "read_note": "Read a note",
           "create_task": "Propose a new task", "update_task": "Propose a task change",
           "complete_task": "Propose completing a task", "create_event": "Propose a calendar event",
           "create_reminder": "Propose a reminder", "create_note": "Propose a new note",

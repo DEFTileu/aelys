@@ -455,3 +455,46 @@ async def test_yesterday_task_turn_filters_old_records_and_returns_evidence(setu
         setup.registry, PermissionContext(actor='test', scopes=frozenset({'tasks.read'})),
         parse_call=lambda raw: ToolCall(raw['name'], raw['input'], raw['id']))
     assert result.steps == 2 and result.text == 'Recorded deadline yesterday'
+
+
+async def test_free_time_uses_complete_owner_projection_across_dst(setup, monkeypatch):
+    from app.ai import calendar_tools
+
+    calendar_tools.register_free_time(setup.registry, setup.db, 'owner')
+    args = {'starts_at': '2026-11-01T00:00:00-04:00', 'ends_at': '2026-11-01T05:00:00-05:00',
+            'duration_minutes': 30}
+
+    async def free(**overrides):
+        return await invoke(setup, 'find_free_time', args | overrides)
+
+    def interval(start, end):
+        return {'starts_at': f'2026-11-01T{start}:00:00+00:00', 'ends_at': f'2026-11-01T{end}:00:00+00:00'}
+
+    assert (await free())['intervals'] == [interval('04', '10')]
+    def event(start, end, owner='owner', **attrs):
+        return CalendarEvent(owner_id=owner, title='Private meeting', starts_at=utc(datetime.fromisoformat(start)),
+                             ends_at=utc(datetime.fromisoformat(end)), timezone='America/New_York', **attrs)
+
+    setup.db.add_all([
+        event('2026-10-31T01:00-04:00', '2026-10-31T02:00-04:00', rrule='FREQ=DAILY;COUNT=2'),
+        event('2026-11-01T05:30Z', '2026-11-01T06:30Z'),
+        event('2026-11-01T06:30Z', '2026-11-01T07:00Z', external_source='google_calendar:x', external_id='busy'),
+        event('2026-11-01T07:00Z', '2026-11-01T10:00Z', external_source='google_calendar:x', external_id='free',
+              external_metadata={'transparency': 'transparent'}),
+        event('2026-11-01T03:00Z', '2026-11-01T11:00Z', deleted_at=AT),
+        event('2026-11-01T03:00Z', '2026-11-01T11:00Z', owner='other'),
+    ])
+    await setup.db.flush()
+    assert await free() == {'intervals': [interval('04', '05'), interval('07', '10')], 'timezone': 'UTC', 'truncated': False}
+    assert await free(limit=1) == {'intervals': [interval('04', '05')], 'timezone': 'UTC', 'truncated': True}
+    assert (await free(starts_at='2026-11-01T05:30Z', ends_at='2026-11-01T06:00Z'))['intervals'] == []
+    assert (await free(duration_minutes=181))['intervals'] == []
+    for overrides in ({'starts_at': 1793538000}, {'starts_at': '2026-11-01T00:00'}, {'duration_minutes': 0}, {'duration_minutes': True},
+                      {'ends_at': '2027-01-01T00:00Z'}, {'ends_at': args['starts_at']}):
+        with pytest.raises(ToolValidationError):
+            await free(**overrides)
+    with pytest.raises(PolicyDenied):
+        await invoke(setup, 'find_free_time', args, context=PermissionContext(actor='owner', scopes=frozenset()))
+    monkeypatch.setattr(calendar_tools, 'MAX_CALENDAR_RECORDS', 2)
+    with pytest.raises(RuntimeError, match='CALENDAR_RANGE_LIMIT'):
+        await free(limit=1)

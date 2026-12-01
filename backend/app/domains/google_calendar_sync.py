@@ -117,6 +117,8 @@ def _parse_event(raw: Any, timezone_name: str) -> _Event:
         raise ValueError('Invalid event identifier')
     cancelled = raw.get('status') == 'cancelled'
     metadata: dict[str, Any] = {}
+    if raw.get('transparency') == 'transparent':
+        metadata['transparency'] = 'transparent'
     parent = raw.get('recurringEventId')
     if parent is not None:
         if not isinstance(parent, str) or not 1 <= len(parent) <= 1024:

@@ -769,3 +769,40 @@ async def test_provider_failure_does_not_complete_alarm_exchange(tmp_path, monke
             assert await db.scalar(select(AIAction.id)) is None
             assert await db.scalar(select(OwnerAlarm.id)) is None
             assert all("alarm_clarification" not in r.tool_scope_json for r in await db.scalars(select(AIRun)))
+
+
+async def test_app_free_time_requires_calendar_for_discovery_and_replay(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.core.models import AIMessage
+
+    zone = ZoneInfo("Asia/Almaty")
+    tomorrow = (datetime.now(zone).date() + timedelta(days=1)).isoformat()
+    answer = "Свободное окно с 09:00 до 09:30."
+    replies = [
+        [tool_use("find_free_time", "free", starts_at=f"{tomorrow}T09:00:00+05:00",
+                  ends_at=f"{tomorrow}T18:00:00+05:00", duration_minutes=30)],
+        [{"type": "text", "text": answer}],
+    ]
+    async with chat(tmp_path, monkeypatch, replies) as (client, script, factory):
+        conversation = (await client.post("/api/v1/ai/conversations", json={
+            "tool_scope": {"scopes": ["calendar.read"]},
+        })).json()["id"]
+        events = await run(client, conversation, "Найди свободные 30 минут завтра с 9 до 18", "free-time",
+                           routing={"provider": "claude", "model": "chat-model", "timezone": zone.key})
+        assert "timezone Asia/Almaty" in script.requests[0]["system"]
+        assert "find_free_time" in {t["name"] for t in script.requests[0]["tools"]}
+        result, = payloads(events, "ai.tool.result")
+        assert result["source"] == "calendar"
+        assert result["result"]["intervals"] == [{"starts_at": f"{tomorrow}T04:00:00+00:00",
+                                                  "ends_at": f"{tomorrow}T13:00:00+00:00"}]
+        assert "".join(row["text"] for row in payloads(events, "ai.text.delta")) == answer
+        async with factory() as session:
+            reply = (await session.scalars(select(AIMessage).where(AIMessage.role == "assistant"))).one()
+            assert {"kind": "source_scopes", "scopes": ["calendar.read"]} in reply.source_refs_json
+        response = await client.patch(f"/api/v1/ai/conversations/{conversation}", json={"scopes": ["notes.read"]})
+        assert response.is_success
+        await run(client, conversation, "Какие есть заметки?", "after-revocation")
+        assert "find_free_time" not in {t["name"] for t in script.requests[-1]["tools"]}
+        assert answer not in json.dumps(script.requests[-1]["messages"], ensure_ascii=False)

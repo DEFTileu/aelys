@@ -74,9 +74,11 @@ async def rows(calendar_sync_setup):
 
 
 async def test_full_then_incremental_repeat_is_idempotent_encrypted_and_shared_sync(calendar_sync_setup):
+    calendar_sync_setup.pages[0]['items'][0]['transparency'] = 'transparent'
     assert await sync.sync_google_calendar('connection', owner_id='owner', at=AT) == {'imported': 1, 'deleted': 0, 'full_sync': True}
     initial = (await rows(calendar_sync_setup))[0]
-    calendar_sync_setup.pages.extend([{'items': [remote()], 'nextSyncToken': 'cursor-2'}])
+    assert initial.external_metadata['transparency'] == 'transparent'
+    calendar_sync_setup.pages.extend([{'items': [remote(transparency='transparent')], 'nextSyncToken': 'cursor-2'}])
     assert await sync.sync_google_calendar('connection', at=AT + timedelta(minutes=1)) == {'imported': 0, 'deleted': 0, 'full_sync': False}
     assert len(await rows(calendar_sync_setup)) == 1 and (await rows(calendar_sync_setup))[0].version == initial.version == 1
     method, url, kwargs = calendar_sync_setup.calls[-1]

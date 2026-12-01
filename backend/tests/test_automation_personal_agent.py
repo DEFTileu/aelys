@@ -463,3 +463,33 @@ async def test_native_telegram_mention_goes_to_owner_agent_as_fenced_evidence(au
     await deliver_agent_replies(integration_id)
     await deliver_agent_replies(integration_id)
     transport.send_message.assert_awaited_once_with(31, "The contact asked about the kite.")
+
+
+async def test_scheduled_calendar_grant_discovers_free_time(automation_client, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.automation import hooks
+    from test_automation_schedules import set_clock
+
+    client, _ = automation_client
+    headers = await _owner(client)
+    await setup_provider(client, headers, tools=True)
+    due = datetime(2030, 6, 1, tzinfo=UTC)
+    rule = await client.post("/api/v1/automations", headers=headers, json={
+        **_rule("personal_agent"), "trigger_kind": "schedule.once",
+        "conditions": {"at": due.isoformat(), "timezone": "Asia/Almaty"},
+        "actions": [{"kind": "run_personal_agent", "args": {
+            "instruction": "Find a free half hour.", "read_scopes": ["calendar.read"],
+        }}],
+    })
+    assert rule.is_success, rule.text
+    offered = []
+
+    async def complete(self, request):
+        offered.extend(tool["name"] for tool in request.tools)
+        return ProviderResponse("Done", Usage(10, 2))
+
+    monkeypatch.setattr(ClaudeAdapter, "complete", complete)
+    set_clock(monkeypatch, due)
+    await hooks.automation_tick()
+    assert set(offered) == {"find_free_time", "read_calendar"}
