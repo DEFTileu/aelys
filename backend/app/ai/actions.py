@@ -62,6 +62,12 @@ async def approve_action(db: AsyncSession, owner_id: str, action_id: str) -> AIA
     call = ToolCall(action.tool, action.arguments_json or {}, action.id)
     project_id = (action.arguments_json or {}).get('project_id')
     try:
+        if action.tool == "cancel_alarm":
+            from .alarm_management import has_alarm_grant, management_registry
+            if (action.source_kind is not None or not action.message_id
+                    or not await has_alarm_grant(db, owner_id, action.conversation_id)):
+                raise PolicyDenied("Alarm cancellation requires an owner chat with the Tasks source enabled")
+            registry = management_registry(db, owner_id, approved_action=action.id) or registry
         context = PermissionContext(actor=f'owner:{owner_id}', scopes=frozenset({registry.descriptor(action.tool).required_scope}),
                                     project_ids=frozenset({str(project_id)}) if project_id is not None else frozenset(), policy_id='ai-action-approval')
         result = dict(await registry.invoke(call, context))

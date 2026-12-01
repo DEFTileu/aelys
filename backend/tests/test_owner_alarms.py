@@ -201,3 +201,90 @@ async def test_private_alarm_clarification_across_midnight(setup, monkeypatch, d
             assert [utc(a.notify_at) for a in alarms] == [(start + timedelta(days=1)).replace(hour=7, minute=30)]
         else:
             assert not alarms
+
+
+@pytest.mark.parametrize("prompt,quoted,cancelled", [
+    ("Отмени таймер", False, None),
+    ("Отмени таймер Чай", False, "tea"),
+    ("Отмени таймер tea", False, "tea"),
+    ("Отмени все таймеры", False, None),
+    ("Отмени таймер Чай", True, None),
+])
+async def test_private_owner_cancel_deferred_dm(setup, monkeypatch, prompt, quoted, cancelled):
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    later = datetime.now(UTC) + timedelta(hours=1)
+    async with sessions() as db:
+        item = await db.get_one(TelegramIntegration, integration_id)
+        for alarm_id, title in [("tea", "Чай"), ("cook", "Каша")]:
+            db.add(OwnerAlarm(id=alarm_id, owner_id=item.owner_id, kind="timer", title=title,
+                              notify_at=AT, notified=True, telegram_at=later, integration_id=item.id,
+                              recipient_id=OWNER, bot_id=item.bot_id))
+        await db.commit()
+    model = Service()
+    model.response = SimpleNamespace(text="", tool_calls=(
+        {"name": "cancel_alarm", "id": "cancel", "input": {}},
+        {"name": "cancel_alarm", "id": "replay", "input": {}},
+    ))
+    monkeypatch.setattr(ai_api, "_service", lambda *a, **kw: model)
+    update = ordinary(1, prompt)
+    if quoted:
+        update["message"]["reply_to_message"] = {"message_id": 100, "text": "Отмени таймер"}
+    fake.updates = [update]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    async with sessions() as db:
+        assert list(await db.scalars(select(OwnerAlarm.id).where(OwnerAlarm.cancel_key.is_not(None)))) == (
+            [cancelled] if cancelled else [])
+    await deliver_alarms(later)
+    assert {text for _, text, _ in fake.sent if text in {"Чай", "Каша"}} == (
+        {"Каша"} if cancelled else {"Чай", "Каша"})
+
+
+async def test_private_bounded_list_is_not_context_for_next_quote(setup, monkeypatch):
+    import json
+
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    due = datetime.now(UTC) + timedelta(hours=1)
+    async with sessions() as db:
+        item = await db.get_one(TelegramIntegration, integration_id)
+        for i in range(2):
+            db.add(OwnerAlarm(id=f"timer-{i}", owner_id=item.owner_id, kind="timer",
+                              title=f"PRIVATE-TIMER-{i}", notify_at=due))
+        await db.commit()
+
+    class Report(Service):
+        async def complete(self, run_id, request, messages, **kwargs):
+            if messages[-1].role == "tool":
+                data = json.loads(messages[-1].content)
+                assert data["has_more"] and [row["id"] for row in data["items"]] == ["timer-0"]
+                self.response = SimpleNamespace(text=data["items"][0]["title"], tool_calls=())
+            return await super().complete(run_id, request, messages, **kwargs)
+
+    edits = []
+
+    async def edit(self, chat_id, message_id, content, **kwargs):
+        edits.append((chat_id, content))
+        return {"message_id": message_id}
+
+    monkeypatch.setattr(fake, "edit_message_text", edit, raising=False)
+    model = Report()
+    model.requests = []
+    model.response = SimpleNamespace(text="", tool_calls=({"name": "list_alarms", "id": "list", "input": {"limit": 1}},))
+    monkeypatch.setattr(ai_api, "_service", lambda *a, **kw: model)
+    fake.updates = [ordinary(1, "Какие у меня таймеры?")]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    assert any(chat == OWNER and "PRIVATE-TIMER-0" in text for chat, text in edits)
+    model.requests.clear()
+    model.response = SimpleNamespace(text="OK", tool_calls=())
+    fake.updates = [ordinary(2, "Покажи таймеры", reply_to_message={"text": "Чужая цитата"})]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    messages, options = model.requests[0]
+    assert "list_alarms" not in {tool["name"] for tool in options["tools"]}
+    assert all("PRIVATE-TIMER" not in message.content for message in messages)

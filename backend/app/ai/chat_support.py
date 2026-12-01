@@ -404,6 +404,11 @@ async def _describe(db: AsyncSession, owner_id: str, tool: str, args: Mapping[st
         if args.get("description"):
             details.append(str(args["description"]))
         return "Create task", str(args.get("title", "")), [item(args.get("title", ""), " · ".join(details), args.get("due_timezone", ""))]
+    if tool == "cancel_alarm":
+        deferred = args["state"] == "telegram_pending"
+        label = "Cancel pending Telegram delivery" if deferred else "Cancel " + args["kind"]
+        when = args["telegram_at"] if deferred else args["notify_at"]
+        return label, args["title"], [item(args["title"], f"{when} ({args['timezone']})", args["id"])]
     if tool == "create_alarm":
         local = datetime.fromisoformat(str(args["notify_at"])).astimezone(ZoneInfo(str(args["timezone"])))
         return "Set " + str(args["kind"]), str(args["title"]), [item(args["title"], local.isoformat(), args["timezone"])]
@@ -435,13 +440,22 @@ def gate_writes(registry: ToolRegistry, db: AsyncSession, owner_id: str, *, conv
                 existing = await db.scalar(select(AIAction).where(AIAction.run_id == run_id, AIAction.tool == tool))
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status}
-            title, summary, items = await _describe(db, owner_id, tool, arguments)
             action_id = None
             if tool in {"create_task", "create_alarm"}:
                 action_id = write_identity(owner_id, message_id or run_id, "proposal-" + tool)
                 existing = await db.get(AIAction, action_id)
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status, "untrusted": True}
+            if tool == "cancel_alarm":
+                from uuid import NAMESPACE_URL, uuid5
+
+                from .alarm_management import resolve_target
+                action_id = str(uuid5(NAMESPACE_URL, f"aelys:{owner_id}:{message_id}:cancel-alarm"))
+                existing = await db.get(AIAction, action_id)
+                if existing:
+                    return {"proposed": True, "action_id": existing.id, "status": existing.status}
+                arguments = await resolve_target(db, owner_id, arguments)
+            title, summary, items = await _describe(db, owner_id, tool, arguments)
             action = AIAction(id=action_id, owner_id=owner_id, conversation_id=conversation_id, run_id=run_id, message_id=message_id,
                               tool=tool, arguments_json=dict(arguments), title=title, summary=summary, items_json=items, status="pending")
             if tool == REGISTER_TRIGGER and arguments["trigger"]["kind"] == "schedule.once":

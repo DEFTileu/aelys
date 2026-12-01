@@ -351,6 +351,8 @@ class OwnerAlarm(Base):
     title: Mapped[str] = mapped_column(String(300))
     notify_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    cancel_key: Mapped[str | None] = mapped_column(String(36), unique=True, index=True)
     telegram_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     integration_id: Mapped[str | None] = mapped_column(String(36))
     recipient_id: Mapped[int | None] = mapped_column(BigInteger)

@@ -90,7 +90,7 @@ _active_jobs: dict[str, str] = {}
 # Russian phrasing is too varied to classify, and writes are versioned and
 # there is no delete tool. Quotes and files are untrusted, so they stay read-only.
 _WRITE_TOOLS = frozenset({'create_task', 'update_task', 'complete_task', 'create_note',
-                          'create_event', 'create_reminder', 'remember', 'forget', 'create_alarm', 'register_personal_agent_trigger'})
+                          'create_event', 'create_reminder', 'remember', 'forget', 'create_alarm', 'cancel_alarm', 'register_personal_agent_trigger'})
 _READ_SCOPES = frozenset({'tasks.read', 'notes.read', 'calendar.read'})
 _DOMAIN_WRITES = {
     'tasks.read': {'tasks.write', 'reminders.write'},
@@ -396,6 +396,11 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             context = PermissionContext(actor=f'telegram-personal:{run_id}', scopes=scopes | public_scopes,
                                         project_ids=projects, policy_id='telegram-owner', external_scopes=(scopes & {'web.search'}) | public_scopes)
             register_chat_sources(registry, db, conversation, message.id, context.scopes)
+            from app.ai.alarm_management import management_registry
+            alarm_tools = None
+            if not file_turn and not job.quote and "tasks.read" in scopes:
+                alarm_tools = management_registry(db, owner_id, prompt=trusted_text, timezone=timezone, job=job)
+                registry = alarm_tools or registry
             trigger: OwnerTrigger = 'telegram_text'
             if file_turn:
                 trigger = 'telegram_file'
@@ -427,7 +432,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
                         raise PolicyDenied('Owner binding or conversation sources changed')
                     authorize(connection, 'ai.personal.generate', external=True)
 
-            replayable_input = not (file_turn or job.quote or subtitles)
+            replayable_input = not (file_turn or job.quote or subtitles or alarm_tools)
 
             async def event(kind: str, payload: Mapping[str, Any]) -> None:
                 nonlocal started_history_message_count, replayable_input

@@ -1,0 +1,231 @@
+"""Inspect and cancel standalone alarms only on an explicit owner turn."""
+
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.core.models import AIConversation, OwnerAlarm
+from app.domains.recurrence import utc
+from app.integrations.telegram_models import TelegramIntegration, TelegramPersonalJob
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import ColumnElement, and_, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .policy import ServerPolicyEngine
+from .tools import ToolDescriptor, ToolRegistry
+
+_ALARMS = r"(?:будильник(?:и|ов|а)?|таймер(?:ы|ов|а)?|alarms?|timers?)"
+_MODIFIER = (
+    r"(?:у меня|мне|мои|моих|все|всех|ещ[её]|сейчас|активны[ех]?|ожидающи[ех]|"
+    r"стоят|есть|установлены|запланированы|на очереди|the|my|me|are|all|active|pending|scheduled)"
+)
+_LIST = re.compile(
+    rf"(?:(?:пожалуйста|please)[, ]+)?(?:какие|покажи|перечисли|список|есть ли|list|show|what)"
+    rf"(?: {_MODIFIER})* {_ALARMS}(?: (?:и|или|and|or) {_ALARMS})*(?: {_MODIFIER})*[.!?]?",
+    re.IGNORECASE,
+)
+_CANCEL = re.compile(
+    r"(?:(?:пожалуйста|please)[, ]+)?(?:отмени|выключи|сними|cancel) "
+    r"(?:(?:мой|единственный|the|my) )?(таймер|будильник|timer|alarm)"
+    r"(?:\s+([^\n]{1,300})|[.!?])?",
+    re.IGNORECASE,
+)
+
+
+class NoArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AlarmTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    version: int
+    title: str
+    kind: str
+    timezone: str
+    notify_at: str
+    state: str
+    telegram_at: str | None
+
+
+class AlarmList(NoArguments):
+    limit: int = Field(default=10, ge=1, le=25)
+
+
+def pending(at: datetime) -> ColumnElement[bool]:
+    return and_(
+        OwnerAlarm.cancel_key.is_(None),
+        or_(
+            and_(OwnerAlarm.notified.is_(False), OwnerAlarm.notify_at > at),
+            and_(OwnerAlarm.notified.is_(True), OwnerAlarm.telegram_at.is_not(None)),
+        ),
+    )
+
+
+def describe(alarm: OwnerAlarm, timezone: str) -> dict[str, Any]:
+    zone = ZoneInfo(timezone)
+    return AlarmTarget(
+        id=alarm.id,
+        version=alarm.version,
+        title=alarm.title,
+        kind=alarm.kind,
+        notify_at=utc(alarm.notify_at).astimezone(zone).isoformat(),
+        timezone=timezone,
+        telegram_at=utc(alarm.telegram_at).astimezone(zone).isoformat()
+        if alarm.telegram_at
+        else None,
+        state="telegram_pending" if alarm.notified else "scheduled",
+    ).model_dump()
+
+
+async def resolve_target(db: AsyncSession, owner_id: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    query = select(OwnerAlarm).where(
+        OwnerAlarm.owner_id == owner_id,
+        OwnerAlarm.kind == args["kind"],
+        pending(datetime.now(UTC)),
+    )
+    if selector := args["selector"]:
+        query = query.where(or_(OwnerAlarm.id == selector, OwnerAlarm.title == selector))
+    matches = (await db.scalars(query.limit(2).execution_options(populate_existing=True))).all()
+    if len(matches) != 1:
+        raise ValueError("No unique pending alarm. Ask the owner for the exact title or ID.")
+    return describe(matches[0], args["timezone"])
+
+
+async def has_alarm_grant(db: AsyncSession, owner_id: str, conversation_id: str) -> bool:
+    conversation = await db.get(AIConversation, conversation_id, populate_existing=True, with_for_update=True)
+    return bool(
+        conversation
+        and conversation.owner_id == owner_id
+        and not conversation.deleted_at
+        and "tasks.read" in (conversation.tool_scope_json or {}).get("scopes", ())
+    )
+
+
+def management_registry(
+    db: AsyncSession,
+    owner_id: str,
+    *,
+    prompt: str = "",
+    timezone: str = "UTC",
+    job: TelegramPersonalJob | None = None,
+    approved_action: str | None = None,
+) -> ToolRegistry | None:
+    text = prompt.strip()
+    listing_requested = bool(_LIST.fullmatch(text))
+    match = _CANCEL.fullmatch(text)
+    if not listing_requested and not approved_action and not match:
+        return None
+    registry = ToolRegistry(ServerPolicyEngine())
+    if listing_requested:
+
+        async def listing(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            limit = args["limit"]
+            rows = (
+                await db.scalars(
+                    select(OwnerAlarm)
+                    .where(
+                        OwnerAlarm.owner_id == owner_id,
+                        pending(datetime.now(UTC)),
+                    )
+                    .order_by(OwnerAlarm.notify_at, OwnerAlarm.id)
+                    .limit(limit + 1)
+                )
+            ).all()
+            return {
+                "items": [describe(row, timezone) for row in rows[:limit]],
+                "has_more": len(rows) > limit,
+            }
+
+        registry.register(
+            ToolDescriptor(
+                "list_alarms",
+                "List pending standalone alarms and timers. "
+                "telegram_pending means the in-app bell already fired.",
+                "tasks.read",
+                lambda args: AlarmList.model_validate(args).model_dump(),
+                listing,
+                input_schema=AlarmList.model_json_schema(),
+            )
+        )
+        return registry
+
+    def validate(args: Mapping[str, Any]) -> Mapping[str, Any]:
+        if approved_action:
+            return AlarmTarget.model_validate(args).model_dump()
+        NoArguments.model_validate(args)
+        assert match
+        kind, selector = match.groups()
+        if selector:
+            selector = selector.strip()
+            if (selector[:1], selector[-1:]) in {("«", "»"), ('"', '"')}:
+                selector = selector[1:-1]
+            if not selector.strip():
+                raise ValueError("Provide the exact alarm title or ID")
+        return {
+            "kind": "timer" if kind.lower() in {"таймер", "timer"} else "alarm",
+            "selector": selector,
+            "timezone": timezone,
+        }
+
+    async def cancel(args: Mapping[str, Any]) -> Mapping[str, Any]:
+        if job:
+            connection = await db.get(
+                TelegramIntegration,
+                job.integration_id,
+                populate_existing=True,
+                with_for_update=True,
+            )
+            if not connection or not job.bound_to(connection):
+                raise ValueError("Owner binding changed")
+            if not job.conversation_id or not await has_alarm_grant(db, owner_id, job.conversation_id):
+                raise ValueError("Conversation source changed")
+            key = job.id
+        elif approved_action:
+            key = approved_action
+        else:
+            raise ValueError("Owner approval required")
+        prior = await db.scalar(
+            select(OwnerAlarm).where(OwnerAlarm.owner_id == owner_id, OwnerAlarm.cancel_key == key)
+        )
+        if prior:
+            return {
+                "id": prior.id,
+                "state": "telegram_cancelled" if prior.notified else "cancelled",
+            }
+        target = args if approved_action else await resolve_target(db, owner_id, args)
+        row = (
+            await db.execute(
+                update(OwnerAlarm)
+                .where(
+                    OwnerAlarm.id == target["id"],
+                    OwnerAlarm.owner_id == owner_id,
+                    OwnerAlarm.version == target["version"],
+                    pending(datetime.now(UTC)),
+                )
+                .values(cancel_key=key, telegram_at=None, version=OwnerAlarm.version + 1)
+                .returning(OwnerAlarm.id, OwnerAlarm.notified)
+            )
+        ).one_or_none()
+        if row is None:
+            raise ValueError("Alarm expired, changed, or already delivered")
+        return {
+            "id": row.id,
+            "state": "telegram_cancelled" if row.notified else "cancelled",
+        }
+
+    schema = AlarmTarget if approved_action else NoArguments
+    registry.register(
+        ToolDescriptor(
+            "cancel_alarm",
+            "Cancel exactly the pending alarm named in this owner message. "
+            "If selection fails ask for an exact title or ID.",
+            "reminders.write",
+            validate,
+            cancel,
+            input_schema=schema.model_json_schema(),
+        )
+    )
+    return registry

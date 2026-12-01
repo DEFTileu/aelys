@@ -40,7 +40,7 @@ async def deliver_alarms(at: datetime | None = None) -> None:
         bells = (
             await db.scalars(
                 select(OwnerAlarm)
-                .where(OwnerAlarm.notify_at <= instant, OwnerAlarm.notified.is_(False))
+                .where(OwnerAlarm.notify_at <= instant, OwnerAlarm.notified.is_(False), OwnerAlarm.cancel_key.is_(None))
                 .order_by(OwnerAlarm.notify_at, OwnerAlarm.id)
                 .limit(200)
             )
@@ -58,8 +58,8 @@ async def deliver_alarms(at: datetime | None = None) -> None:
             )
             claim = await db.scalar(
                 update(OwnerAlarm)
-                .where(OwnerAlarm.id == alarm.id, OwnerAlarm.notified.is_(False))
-                .values(notified=True)
+                .where(OwnerAlarm.id == alarm.id, OwnerAlarm.notified.is_(False), OwnerAlarm.cancel_key.is_(None))
+                .values(notified=True, version=OwnerAlarm.version + 1)
                 .returning(OwnerAlarm.id)
             )
             if claim:
@@ -76,7 +76,7 @@ async def deliver_alarms(at: datetime | None = None) -> None:
         ids = (
             await db.scalars(
                 select(OwnerAlarm.id)
-                .where(OwnerAlarm.telegram_at <= instant)
+                .where(OwnerAlarm.telegram_at <= instant, OwnerAlarm.notified.is_(True))
                 .order_by(OwnerAlarm.telegram_at, OwnerAlarm.id)
                 .limit(200)
             )
@@ -93,7 +93,7 @@ async def deliver_alarms(at: datetime | None = None) -> None:
             claim = await db.scalar(
                 update(OwnerAlarm)
                 .where(OwnerAlarm.id == alarm.id, OwnerAlarm.telegram_at <= instant)
-                .values(telegram_at=deferred if deferred > instant else None)
+                .values(version=OwnerAlarm.version + 1, telegram_at=deferred if deferred > instant else None)
                 .returning(OwnerAlarm.id)
                 .execution_options(synchronize_session=False)
             )
@@ -110,8 +110,8 @@ async def deliver_alarms(at: datetime | None = None) -> None:
             except TelegramError as error:
                 if retry := error.retry_send_at(utc(at or datetime.now(UTC))):
                     await db.execute(update(OwnerAlarm).where(
-                        OwnerAlarm.id == alarm_id, OwnerAlarm.telegram_at.is_(None),
-                    ).values(telegram_at=retry))
+                        OwnerAlarm.id == alarm_id, OwnerAlarm.telegram_at.is_(None), OwnerAlarm.cancel_key.is_(None),
+                    ).values(telegram_at=retry, version=OwnerAlarm.version + 1))
                     await db.commit()
             except Exception:  # noqa: BLE001 - Telegram has no idempotency key. Preserve the in-app notification.
                 logger.info("Telegram alarm delivery unavailable")

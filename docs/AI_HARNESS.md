@@ -275,6 +275,8 @@ The scheduler checks due rules every 30 seconds while the backend is running. Fo
 
 «Поставь таймер на 10 минут» and «Разбуди меня завтра в 07:30» create standalone Aelys alarms. The backend persists the due instant. A five-second worker creates the in-app notification and attempts delivery to the bound private Telegram chat. Quiet hours can defer Telegram delivery. Telegram’s explicit rate-limit response schedules another attempt after its requested delay. The in-app notification remains available if Telegram delivery fails or the recipient changes. Phone sound and lock-screen behavior follow the device's Telegram settings.
 
+With the Tasks source enabled, «Какие таймеры и будильники активны?» lists upcoming alarms and outstanding private Telegram deliveries with IDs and local times. «Отмени таймер Чай» selects an exact title. You can substitute the ID or omit the title when only one timer is pending. App chat shows an approval card. The verified owner’s private Telegram request cancels directly. After the in-app notification has fired, cancellation can only stop an outstanding Telegram delivery.
+
 For «Будильник завтра», Aelys asks for the missing time. The owner can reply «в 07:30» in the same conversation within 30 minutes. The alarm keeps the date and time zone of the original request.
 
 «Создай задачу “Позвонить Дане” через 20 минут» creates a task with a deadline measured from the owner's message. «Создай задачу “Отправить отчёт” на завтра» uses 23:59 in the owner's time zone. The app approval card keeps the resolved instant. The original Telegram send time anchors relative requests after a polling delay.

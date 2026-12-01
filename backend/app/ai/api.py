@@ -936,6 +936,9 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                                           **{key: str(payload[key]) for key in ("detail", "source") if payload.get(key)}}
                     proposals += kind == "ai.action.proposed"
                     live.put_nowait(await emit(kind, payload))
+                from .alarm_management import management_registry
+                alarm_tools = management_registry(db, user.id, prompt=last_message.content, timezone=timezone) if alarm_enabled else None
+                registry = alarm_tools or registry
                 gate_writes(registry, db, user.id, conversation_id=item.conversation_id, run_id=run_id, message_id=item.prompt_message_id, announce=tool_event)
                 turn_scopes = trigger_scopes | public_scopes
                 if effective_scopes:
@@ -1003,7 +1006,7 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                         last_message.source_refs_json = [*prior_refs, *(ref for ref in dependencies if ref not in prior_refs)]
                     if result.recalled_history:
                         source_refs.append({"kind": "chat_history"})
-                    source_refs.extend(history_source_refs(history, result.source_scopes, isolated=bool(attachment_ids)))
+                    source_refs.extend(history_source_refs(history, result.source_scopes, isolated=bool(attachment_ids or alarm_tools)))
                     answer = AIMessage(conversation_id=item.conversation_id, role="assistant", content=reply, steps_json=list(steps.values()), source_refs_json=answer_refs())
                     db.add(answer)
                     await db.flush()
