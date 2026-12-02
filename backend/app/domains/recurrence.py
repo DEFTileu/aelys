@@ -1,6 +1,6 @@
 """Bounded local-calendar recurrence projection; never creates duplicate events."""
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from itertools import islice
 from zoneinfo import ZoneInfo
 
@@ -14,7 +14,25 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def parse_rule(value: str, starts_at: datetime, timezone_name: str):
+def day_wall_time(instant: datetime, zone: ZoneInfo) -> datetime:
+    """Recover date-only midnight when a clock change stored it as 01:00."""
+    local = utc(instant).astimezone(zone)
+    midnight = datetime.combine(local.date(), time.min, zone)
+    return midnight if utc(midnight) == utc(instant) else local
+
+
+def occurrence_instant(wall: datetime, zone: ZoneInfo, *, all_day: bool) -> datetime | None:
+    instant = utc(wall)
+    observed = instant.astimezone(zone)
+    if observed.replace(tzinfo=None) == wall.replace(tzinfo=None):
+        return instant
+    # Where clocks advance at midnight, an all-day event still occupies that date.
+    if all_day and wall.time() == time.min and observed.date() == wall.date():
+        return instant
+    return None
+
+
+def parse_rule(value: str, starts_at: datetime, timezone_name: str, *, all_day: bool = False):
     zone = ZoneInfo(timezone_name)
     text = value.removeprefix('RRULE:').upper()
     if not text or len(text) > 500 or '\n' in text or '\r' in text:
@@ -29,15 +47,17 @@ def parse_rule(value: str, starts_at: datetime, timezone_name: str):
         raise ValueError('INTERVAL and COUNT must be positive')
     if 'COUNT' in fields and 'UNTIL' in fields:
         raise ValueError('Use COUNT or UNTIL, not both')
-    return rrulestr(text, dtstart=utc(starts_at).astimezone(zone))
+    start = day_wall_time(starts_at, zone) if all_day else utc(starts_at).astimezone(zone)
+    return rrulestr(text, dtstart=start)
 
 
-def recurrence_starts(starts_at: datetime, timezone_name: str, rule: str | None) -> Iterator[datetime]:
+def recurrence_starts(starts_at: datetime, timezone_name: str, rule: str | None, *,
+                      all_day: bool = False) -> Iterator[datetime]:
     if not rule:
         yield utc(starts_at)
         return
     zone = ZoneInfo(timezone_name)
-    values = parse_rule(rule, starts_at, timezone_name)
+    values = parse_rule(rule, starts_at, timezone_name, all_day=all_day)
     fields = dict(part.split('=', 1) for part in rule.removeprefix('RRULE:').upper().split(';'))
     count = int(fields['COUNT']) if 'COUNT' in fields else None
     if count:
@@ -46,9 +66,8 @@ def recurrence_starts(starts_at: datetime, timezone_name: str, rule: str | None)
     for index, value in enumerate(islice(values, MAX_ITERATIONS + 1)):
         if index >= MAX_ITERATIONS:
             raise ValueError('Recurrence scan limit exceeded; shorten the series')
-        instant = utc(value)
-        # RFC 5545: a nonexistent local time must not consume COUNT.
-        if instant.astimezone(zone).replace(tzinfo=None) != value.replace(tzinfo=None):
+        instant = occurrence_instant(value, zone, all_day=all_day)
+        if instant is None:
             continue
         valid_count += 1
         if count and valid_count > count:
@@ -60,13 +79,22 @@ def occurrences(starts_at: datetime, ends_at: datetime, timezone_name: str, rule
                 window_start: datetime, window_end: datetime, *, all_day: bool = False) -> list[tuple[datetime, datetime]]:
     """All-day repeats keep local date boundaries. Timed repeats keep elapsed duration."""
     start, end, lower, upper = map(utc, (starts_at, ends_at, window_start, window_end))
-    wall_zone = ZoneInfo(timezone_name) if all_day and rule else None
-    duration = end.astimezone(wall_zone) - start.astimezone(wall_zone) if wall_zone else end - start
+    duration = end - start
+    wall_end = None
+    days = timedelta()
+    if all_day and rule:
+        zone = ZoneInfo(timezone_name)
+        wall_end = day_wall_time(end, zone)
+        days = wall_end.date() - start.astimezone(zone).date()
     result: list[tuple[datetime, datetime]] = []
-    for instant in recurrence_starts(start, timezone_name, rule):
+    for instant in recurrence_starts(start, timezone_name, rule, all_day=all_day):
         if instant >= upper:
             break
-        finish = utc(instant.astimezone(wall_zone) + duration) if wall_zone else instant + duration
+        if wall_end:
+            last_date = instant.astimezone(wall_end.tzinfo).date() + days
+            finish = utc(datetime.combine(last_date, wall_end.timetz()))
+        else:
+            finish = instant + duration
         if finish > lower:
             result.append((instant, finish))
             if len(result) > MAX_OCCURRENCES:
@@ -74,5 +102,7 @@ def occurrences(starts_at: datetime, ends_at: datetime, timezone_name: str, rule
     return result
 
 
-def next_occurrence(starts_at: datetime, timezone_name: str, rule: str | None, after: datetime) -> datetime | None:
-    return next((value for value in recurrence_starts(starts_at, timezone_name, rule) if value > utc(after)), None)
+def next_occurrence(starts_at: datetime, timezone_name: str, rule: str | None, after: datetime, *,
+                    all_day: bool = False) -> datetime | None:
+    starts = recurrence_starts(starts_at, timezone_name, rule, all_day=all_day)
+    return next((value for value in starts if value > utc(after)), None)

@@ -68,6 +68,25 @@ def test_nonexistent_dst_time_does_not_consume_rrule_count():
         '2026-03-07T07:30:00+00:00', '2026-03-09T06:30:00+00:00', '2026-03-10T06:30:00+00:00']
 
 
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("first", [0, 1])
+def test_all_day_sundays_include_a_date_whose_midnight_is_skipped(imported, first):
+    days = [
+        ("2026-08-30T04:00Z", "2026-08-31T04:00Z"),
+        ("2026-09-06T04:00Z", "2026-09-07T03:00Z"),
+        ("2026-09-13T03:00Z", "2026-09-14T03:00Z"),
+    ]
+    rule = f"FREQ=WEEKLY;COUNT={len(days) - first}"
+    start, end = days[first]
+    item = event("sunday", start=start, end=end, all_day=True,
+                 source="google_calendar:connection" if imported else None,
+                 metadata={"recurrence": [f"RRULE:{rule}"]} if imported else {})
+    item.timezone = "America/Santiago"
+    item.rrule = rule
+    values = projection.project_google_calendar_events([item], dt(days[0][0]), dt(days[-1][1]))
+    assert [(a, b) for _, a, b in values] == [(dt(a), dt(b)) for a, b in days[first:]]
+
+
 def test_local_events_keep_existing_recurrence_and_overlap_bounds():
     local = event('local', source=None)
     local.rrule = 'FREQ=DAILY;COUNT=3'

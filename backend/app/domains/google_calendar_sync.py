@@ -144,7 +144,7 @@ def _parse_event(raw: Any, timezone_name: str) -> _Event:
         recurrence = raw.get('recurrence', [])
         if not isinstance(recurrence, list) or any(not isinstance(line, str) for line in recurrence):
             raise ValueError('Invalid recurrence')
-        validate_google_recurrence(recurrence, start, zone_name)
+        validate_google_recurrence(recurrence, start, zone_name, all_day=all_day)
         if recurrence:
             metadata['recurrence'] = recurrence
         first_rule = next((line.removeprefix('RRULE:') for line in recurrence if line.startswith('RRULE:')), None)
