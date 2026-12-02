@@ -225,8 +225,12 @@ pub(crate) struct ProbeEvidence {
 
 impl ProbeEvidence {
     pub(crate) fn is_bound_to(&self, profile: &SandboxProfile) -> bool {
-        let runtime_digest = runtime_path().and_then(|path| digest_file(&path));
-        let probe_digest = bundled_probe_path()
+        runtime_path().is_ok_and(|runtime| self.matches_bundle(profile, &runtime))
+    }
+
+    fn matches_bundle(&self, profile: &SandboxProfile, runtime: &Path) -> bool {
+        let runtime_digest = digest_file(runtime);
+        let probe_digest = probe_beside_runtime(runtime)
             .and_then(|path| fs::canonicalize(path).map_err(RuntimeError::from))
             .and_then(|path| digest_file(&path));
         self.provenance.canonical_root == profile.root
@@ -238,16 +242,14 @@ impl ProbeEvidence {
 
 /// Resolve the only probe identity accepted by the runtime.
 ///
-/// The probe is bundled beside the runtime executable. Test binaries are in a
-/// `deps` directory, so their sibling bundle directory is used in that case.
+/// Installed builds bundle the probe beside the runtime executable.
+/// Development binaries in `deps` or `examples` use their parent bundle directory.
 /// No caller supplied path or environment variable can change this identity.
 pub fn bundled_probe_path() -> RuntimeResult<PathBuf> {
-    let runtime = std::env::current_exe().map_err(|e| {
-        RuntimeError::IsolationUnavailable(format!("runtime path unavailable: {e}"))
-    })?;
-    let runtime = fs::canonicalize(runtime).map_err(|e| {
-        RuntimeError::IsolationUnavailable(format!("runtime path unavailable: {e}"))
-    })?;
+    probe_beside_runtime(&runtime_path()?)
+}
+
+fn probe_beside_runtime(runtime: &Path) -> RuntimeResult<PathBuf> {
     let runtime_dir = runtime.parent().ok_or_else(|| {
         RuntimeError::IsolationUnavailable("runtime has no parent directory".into())
     })?;
@@ -423,6 +425,11 @@ mod tests {
     fn probe_evidence_requires_matching_profile_and_digests() {
         let root = tempfile::tempdir().unwrap();
         let other_root = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let runtime = bundle.path().join("aelys-runtime");
+        let probe = bundle.path().join(BUNDLED_PROBE_NAME);
+        fs::write(&runtime, b"runtime fixture").unwrap();
+        fs::write(&probe, b"probe fixture").unwrap();
         let profile = SandboxProfile::new(root.path()).unwrap();
         let other_profile = SandboxProfile::new(other_root.path()).unwrap();
         let result = ProbeResult {
@@ -442,15 +449,19 @@ mod tests {
             provenance: ProbeProvenance {
                 canonical_root: profile.root.clone(),
                 profile_digest: profile.digest(),
-                runtime_digest: digest_file(&runtime_path().unwrap()).unwrap(),
-                probe_digest: digest_file(
-                    &fs::canonicalize(bundled_probe_path().unwrap()).unwrap(),
-                )
-                .unwrap(),
+                runtime_digest: digest_file(&runtime).unwrap(),
+                probe_digest: digest_file(&probe).unwrap(),
             },
         };
 
-        assert!(evidence.is_bound_to(&profile));
-        assert!(!evidence.is_bound_to(&other_profile));
+        assert!(evidence.matches_bundle(&profile, &runtime));
+        assert!(!evidence.matches_bundle(&other_profile, &runtime));
+        fs::write(&runtime, b"changed runtime").unwrap();
+        assert!(!evidence.matches_bundle(&profile, &runtime));
+        fs::write(&runtime, b"runtime fixture").unwrap();
+        fs::write(&probe, b"changed probe").unwrap();
+        assert!(!evidence.matches_bundle(&profile, &runtime));
+        fs::remove_file(&probe).unwrap();
+        assert!(!evidence.matches_bundle(&profile, &runtime));
     }
 }
