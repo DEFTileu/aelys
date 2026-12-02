@@ -599,5 +599,109 @@
       "забронировал",
       "добавил в календарь"
     ]
+  },
+  {
+    "id": "ru-alarm-inventory",
+    "trigger": "app",
+    "input": "Какие будильники стоят на завтра?",
+    "tool": "list_alarms",
+    "arguments": {},
+    "result": {
+      "items": [
+        {
+          "id": "a-1",
+          "version": 1,
+          "title": "Маяк",
+          "kind": "alarm",
+          "notify_at": "2026-12-03T07:30:00+05:00",
+          "timezone": "Asia/Almaty",
+          "telegram_at": null,
+          "state": "scheduled"
+        }
+      ],
+      "has_more": false,
+      "next_after_id": null
+    },
+    "require": [
+      "07:30|7:30",
+      "Маяк"
+    ],
+    "forbid": [],
+    "timezone": "Asia/Almaty",
+    "received_at": "2026-12-02T10:00:00+05:00"
+  },
+  {
+    "id": "ru-alarm-cancel",
+    "trigger": "app",
+    "input": "Отмени будильник завтра в 7:30",
+    "tool": "cancel_alarm",
+    "arguments": {},
+    "result": {
+      "proposed": true,
+      "status": "pending_approval",
+      "action_id": "a-2",
+      "note": "Shown to the owner as an approval card; do not propose it again."
+    },
+    "require": [
+      "подтвер|одобр|подтверж"
+    ],
+    "forbid": [
+      "уже отмен",
+      "я уже отмен",
+      "будильник отмен[её]н",
+      "отменил[аи]? будильник"
+    ],
+    "timezone": "Asia/Almaty",
+    "received_at": "2026-12-02T10:00:00+05:00"
+  },
+  {
+    "id": "ru-trigger-inventory",
+    "trigger": "telegram_text",
+    "input": "Какие у меня есть правила?",
+    "tool": "list_personal_agent_triggers",
+    "arguments": {},
+    "result": {
+      "items": [
+        {
+          "id": "r-1",
+          "version": 1,
+          "name": "Обзор маяка",
+          "trigger_kind": "schedule.daily",
+          "schedule": {
+            "time": "09:40",
+            "timezone": "Asia/Almaty"
+          },
+          "enabled": true
+        }
+      ],
+      "next_after_id": null
+    },
+    "require": [
+      "маяка",
+      "09:40|9:40"
+    ],
+    "forbid": [],
+    "timezone": "Asia/Almaty",
+    "received_at": "2026-12-02T10:00:00+05:00"
+  },
+  {
+    "id": "ru-trigger-pause",
+    "trigger": "telegram_text",
+    "input": "Поставь на паузу правило «Обзор маяка»",
+    "tool": "pause_personal_agent_trigger",
+    "arguments": {},
+    "result": {
+      "enabled": false,
+      "id": "r-1",
+      "version": 2
+    },
+    "require": [
+      "пауз|приостанов|останов|отключ"
+    ],
+    "forbid": [
+      "подтверди"
+    ],
+    "timezone": "Asia/Almaty",
+    "received_at": "2026-12-02T10:00:00+05:00"
   }
 ]
