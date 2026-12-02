@@ -59,7 +59,8 @@ async def test_app_target_is_server_resolved_and_versioned(tmp_path, monkeypatch
             assert saved.enabled == stale and saved.version == rule["version"] + 1
 
 
-async def test_app_inventory_redacted_and_isolated(tmp_path, monkeypatch):
+@pytest.mark.parametrize("question", [LIST_TEXT, "Какие у меня есть правила?"])
+async def test_app_inventory_redacted_and_isolated(tmp_path, monkeypatch, question):
     replies = [
         [tool_use(LIST, "list")],
         [{"type": "text", "text": "private inventory answer"}],
@@ -69,7 +70,7 @@ async def test_app_inventory_redacted_and_isolated(tmp_path, monkeypatch):
         cid = await conversation(client, [])
         rule = await daily(client)
         await daily(client, PRIVATE)
-        events = await run(client, cid, LIST_TEXT, "list")
+        events = await run(client, cid, question, "list")
         [result] = payloads(events, "ai.tool.result")
         assert {i["name"] for i in result["result"]["items"]} == {NAME, "schedule.daily"}
         assert next(i for i in result["result"]["items"] if i["name"] == NAME) == {
@@ -134,3 +135,44 @@ async def test_inventory_pages_and_ambiguous_pause_stay_owner_bound(tmp_path, mo
         events = await run(client, cid, PAUSE_TEXT, "ambiguous")
         assert not payloads(events, "ai.action.proposed")
         assert "No unique matching trigger" in payloads(events, "ai.tool.result")[0]["result"]["error"]
+
+
+async def test_list_and_pause_use_the_same_owner_and_action_filters(ai_test_engine):
+    from app.ai.models import PermissionContext, ToolCall
+    from app.ai.policy import ServerPolicyEngine
+    from app.ai.tools import ToolRegistry
+    from app.ai.trigger_management import management_request, register_management
+    from app.core.models import User
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    sessions = async_sessionmaker(ai_test_engine, expire_on_commit=False)
+    async with sessions() as db:
+        owner, other = User(), User()
+        db.add_all([owner, other])
+        await db.flush()
+        one_action = [{"kind": "run_personal_agent", "args": {"instruction": PRIVATE}}]
+        for key, user, actions in [
+            ("mine", owner, one_action),
+            ("foreign", other, one_action),
+            ("multiple-actions", owner, one_action + [{"kind": "create_notification"}]),
+        ]:
+            db.add(AutomationRule(id=key, owner_id=user.id, name=NAME, policy_ref="personal_agent",
+                                  trigger_kind="task.created", actions_json=actions))
+        await db.commit()
+
+        async def invoke(text, tool):
+            request = management_request(text)
+            assert request is not None
+            registry = ToolRegistry(ServerPolicyEngine())
+            await register_management(registry, db, owner.id, request)
+            return await registry.invoke(ToolCall(tool, {}), PermissionContext(owner.id, frozenset({request.scope})))
+
+        inventory = await invoke("Покажи мои правила агента", LIST)
+        assert [entry["id"] for entry in inventory["items"]] == ["mine"]
+        paused = await invoke("Поставь на паузу правило “Ежедневная сводка”", PAUSE)
+        assert paused == {"id": "mine", "version": 2, "enabled": False}
+        await db.commit()
+    async with sessions() as db:
+        assert not (await db.get_one(AutomationRule, "mine")).enabled
+        assert (await db.get_one(AutomationRule, "foreign")).enabled
+        assert (await db.get_one(AutomationRule, "multiple-actions")).enabled

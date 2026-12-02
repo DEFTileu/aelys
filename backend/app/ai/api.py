@@ -941,7 +941,8 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                     proposals += kind == "ai.action.proposed"
                     live.put_nowait(await emit(kind, payload))
                 from .alarm_management import management_registry
-                alarm_tools = management_registry(db, user.id, prompt=last_message.content, timezone=timezone) if alarm_enabled else None
+                alarm_tools = management_registry(db, user.id, prompt=last_message.content, timezone=timezone,
+                                                  at=last_message.created_at) if alarm_enabled else None
                 registry = alarm_tools or registry
                 gate_writes(registry, db, user.id, conversation_id=item.conversation_id, run_id=run_id, message_id=item.prompt_message_id, announce=tool_event)
                 turn_scopes = trigger_scopes | public_scopes

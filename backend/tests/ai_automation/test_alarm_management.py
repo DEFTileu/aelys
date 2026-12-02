@@ -1,12 +1,47 @@
 """Standalone alarms through the app chat and action endpoints."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from app.core.models import OwnerAlarm, User
 from app.domains.owner_alarms import deliver_alarms
 from sqlalchemy import select
 from test_ai_chat_design import chat, payloads, run, tool_use
+
+
+async def test_owner_lists_tomorrows_alarms_and_cancels_by_local_clock(tmp_path, monkeypatch):
+    zone = ZoneInfo("Asia/Almaty")
+    day = datetime.now(zone).date() + timedelta(days=1)
+    dawn = datetime.combine(day, time(7, 30), zone).astimezone(UTC)
+    routing = {"provider": "claude", "model": "chat-model", "timezone": zone.key}
+    async with chat(tmp_path, monkeypatch, [[]]) as (client, script, sessions):
+        cid = (await client.post("/api/v1/ai/conversations", json={})).json()["id"]
+        async with sessions() as db:
+            owner = await db.scalar(select(User.id))
+            for key, kind, when in [("tomorrow-dawn", "alarm", dawn), ("other-day", "alarm", dawn + timedelta(days=1)),
+                                    ("different-kind", "timer", dawn)]:
+                db.add(OwnerAlarm(id=key, owner_id=owner, title=key, kind=kind, notify_at=when))
+            await db.commit()
+        script.replies = [[tool_use("list_alarms", "listing")], []]
+        await run(client, cid, "Какие будильники стоят на завтра?", "list-by-day", routing=routing)
+        output = str(script.requests[-1]["messages"][-1])
+        assert "tomorrow-dawn" in output and "other-day" not in output and "different-kind" not in output
+
+        script.replies = [[tool_use("cancel_alarm", "cancel")], []]
+        ambiguous = await run(client, cid, "Отмени будильник на 07:30", "two-days", routing=routing)
+        assert not payloads(ambiguous, "ai.action.proposed")
+
+        script.replies = [[tool_use("cancel_alarm", "cancel-specific")], []]
+        chosen = await run(client, cid, "Отмени будильник завтра в 7:30", "specific-day", routing=routing)
+        card, = payloads(chosen, "ai.action.proposed")
+        assert card["items"][0]["meta"] == "tomorrow-dawn"
+        assert (await client.post(f"/api/v1/ai/actions/{card['action_id']}/approve")).json()["status"] == "approved"
+
+        script.replies = [[tool_use("cancel_alarm", "cancel-remaining")], []]
+        remaining = await run(client, cid, "Отмени будильник на 07:30", "unique-time", routing=routing)
+        card, = payloads(remaining, "ai.action.proposed")
+        assert card["items"][0]["meta"] == "other-day"
 
 
 @pytest.mark.parametrize("outcome", ["approved", "expired", "revoked", "stale", "delivered"])

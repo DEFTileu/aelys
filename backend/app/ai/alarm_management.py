@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -23,7 +23,8 @@ _MODIFIER = (
 )
 _LIST = re.compile(
     rf"(?:(?:пожалуйста|please)[, ]+)?(?:какие|покажи|перечисли|список|есть ли|list|show|what)"
-    rf"(?: {_MODIFIER})* {_ALARMS}(?: (?:и|или|and|or) {_ALARMS})*(?: {_MODIFIER})*[.!?]?",
+    rf"(?: {_MODIFIER})* (?P<kinds>{_ALARMS}(?: (?:и|или|and|or) {_ALARMS})*)"
+    rf"(?: {_MODIFIER})*(?: (?:на )?(?P<day>сегодня|завтра|today|tomorrow))?[.!?]?",
     re.IGNORECASE,
 )
 _CANCEL = re.compile(
@@ -32,6 +33,21 @@ _CANCEL = re.compile(
     r"(?:\s+([^\n]{1,300})|[.!?])?",
     re.IGNORECASE,
 )
+_CLOCK = re.compile(
+    r"(?:(?:на )?(?P<day>сегодня|завтра|today|tomorrow) )?(?:(?:на|в|at) )?"
+    r"(?P<hour>[01]?[0-9]|2[0-3]):(?P<minute>[0-5][0-9])[.!?]?", re.IGNORECASE,
+)
+
+
+def _local_date(day: str, at: datetime, zone: ZoneInfo) -> date:
+    today = utc(at).astimezone(zone).date()
+    return today + timedelta(days=1) if day.casefold() in {"завтра", "tomorrow"} else today
+
+
+def _on_local_day(day: date, zone: ZoneInfo) -> ColumnElement[bool]:
+    start = datetime.combine(day, time.min, zone)
+    end = datetime.combine(day + timedelta(days=1), time.min, zone)
+    return and_(OwnerAlarm.notify_at >= utc(start), OwnerAlarm.notify_at < utc(end))
 
 
 class NoArguments(BaseModel):
@@ -52,6 +68,7 @@ class AlarmTarget(BaseModel):
 
 class AlarmList(NoArguments):
     limit: int = Field(default=10, ge=1, le=25)
+    after_id: str | None = Field(default=None, min_length=1, max_length=36)
 
 
 def pending(at: datetime) -> ColumnElement[bool]:
@@ -86,9 +103,26 @@ async def resolve_target(db: AsyncSession, owner_id: str, args: Mapping[str, Any
         OwnerAlarm.kind == args["kind"],
         pending(datetime.now(UTC)),
     )
+    if day := args.get("local_date"):
+        query = query.where(_on_local_day(day, ZoneInfo(args["timezone"])))
     if selector := args["selector"]:
         query = query.where(or_(OwnerAlarm.id == selector, OwnerAlarm.title == selector))
-    matches = (await db.scalars(query.limit(2).execution_options(populate_existing=True))).all()
+    query = query.execution_options(populate_existing=True)
+    if args.get("clock") is None:
+        matches = list(await db.scalars(query.limit(2)))
+    else:
+        matches = []
+        zone = ZoneInfo(args["timezone"])
+        rows = await db.stream_scalars(query.execution_options(yield_per=64))
+        try:
+            async for row in rows:
+                local = utc(row.notify_at).astimezone(zone)
+                if (local.hour, local.minute) == args["clock"]:
+                    matches.append(row)
+                    if len(matches) == 2:
+                        break
+        finally:
+            await rows.close()
     if len(matches) != 1:
         raise ValueError("No unique pending alarm. Ask the owner for the exact title or ID.")
     return describe(matches[0], args["timezone"])
@@ -110,39 +144,56 @@ def management_registry(
     *,
     prompt: str = "",
     timezone: str = "UTC",
+    at: datetime | None = None,
     job: TelegramPersonalJob | None = None,
     approved_action: str | None = None,
 ) -> ToolRegistry | None:
     text = prompt.strip()
-    listing_requested = bool(_LIST.fullmatch(text))
+    listing_request = _LIST.fullmatch(text)
     match = _CANCEL.fullmatch(text)
-    if not listing_requested and not approved_action and not match:
+    if not listing_request and not approved_action and not match:
         return None
     registry = ToolRegistry(ServerPolicyEngine())
-    if listing_requested:
+    received_at = at or datetime.now(UTC)
+    if listing_request:
+        words = listing_request["kinds"].casefold()
+        kinds = []
+        if "будильник" in words or "alarm" in words:
+            kinds.append("alarm")
+        if "таймер" in words or "timer" in words:
+            kinds.append("timer")
+        query = select(OwnerAlarm).where(OwnerAlarm.owner_id == owner_id, OwnerAlarm.kind.in_(kinds))
+        if day := listing_request["day"]:
+            zone = ZoneInfo(timezone)
+            query = query.where(_on_local_day(_local_date(day, received_at, zone), zone))
 
         async def listing(args: Mapping[str, Any]) -> Mapping[str, Any]:
             limit = args["limit"]
+            page = query.where(pending(datetime.now(UTC)))
+            if after_id := args["after_id"]:
+                previous = await db.scalar(query.where(OwnerAlarm.id == after_id))
+                if previous is None:
+                    raise ValueError("Unknown alarm cursor. Request the first page again.")
+                page = page.where(or_(
+                    OwnerAlarm.notify_at > previous.notify_at,
+                    and_(OwnerAlarm.notify_at == previous.notify_at, OwnerAlarm.id > previous.id),
+                ))
             rows = (
                 await db.scalars(
-                    select(OwnerAlarm)
-                    .where(
-                        OwnerAlarm.owner_id == owner_id,
-                        pending(datetime.now(UTC)),
-                    )
-                    .order_by(OwnerAlarm.notify_at, OwnerAlarm.id)
-                    .limit(limit + 1)
+                    page.order_by(OwnerAlarm.notify_at, OwnerAlarm.id).limit(limit + 1)
                 )
             ).all()
             return {
                 "items": [describe(row, timezone) for row in rows[:limit]],
                 "has_more": len(rows) > limit,
+                "next_after_id": rows[limit - 1].id if len(rows) > limit else None,
             }
 
         registry.register(
             ToolDescriptor(
                 "list_alarms",
-                "List pending standalone alarms and timers. "
+                "List pending alarms or timers requested by the owner. "
+                "To continue, pass next_after_id as after_id. "
                 "telegram_pending means the in-app bell already fired.",
                 "tasks.read",
                 lambda args: AlarmList.model_validate(args).model_dump(),
@@ -158,16 +209,25 @@ def management_registry(
         NoArguments.model_validate(args)
         assert match
         kind, selector = match.groups()
+        wall = None
+        local_date = None
         if selector:
             selector = selector.strip()
             if (selector[:1], selector[-1:]) in {("«", "»"), ('"', '"')}:
                 selector = selector[1:-1]
-            if not selector.strip():
-                raise ValueError("Provide the exact alarm title or ID")
+                if not selector.strip():
+                    raise ValueError("Provide the exact alarm title or ID")
+            elif clock := _CLOCK.fullmatch(selector):
+                wall = (int(clock["hour"]), int(clock["minute"]))
+                if clock["day"]:
+                    local_date = _local_date(clock["day"], received_at, ZoneInfo(timezone))
+                selector = None
         return {
             "kind": "timer" if kind.lower() in {"таймер", "timer"} else "alarm",
             "selector": selector,
             "timezone": timezone,
+            "clock": wall,
+            "local_date": local_date,
         }
 
     async def cancel(args: Mapping[str, Any]) -> Mapping[str, Any]:

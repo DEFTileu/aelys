@@ -43,17 +43,24 @@ class Target(Args):
 def management_request(text: str) -> Management | None:
     command = text.strip()
     if re.fullmatch(
-        r"(?:какие у меня настроены автозапуски|покажи (?:мои )?автозапуски|list (?:my )?(?:personal agent triggers|triggers))[?.!]?",
+        r"(?:(?:какие (?:у меня )?(?:(?:есть|настроены) )?|покажи (?:мои )?)"
+        r"(?:автозапуски|правила(?: агента)?)|list (?:my )?(?:personal agent triggers|triggers))[?.!]?",
         command,
         re.IGNORECASE,
     ):
         return Management(kind="list")
     match = re.fullmatch(
-        r"(?:поставь на паузу|приостанови|pause) (?:автозапуск |trigger )?([\w][\w -]{0,199})[.!]?",
+        r'(?:поставь на паузу|приостанови|pause) (?:(?:автозапуск|правило|trigger) )?'
+        r'(«[^»\n]{1,200}»|“[^”\n]{1,200}”|"[^"\n]{1,200}"|[\w][\w -]{0,199})[.!]?',
         command,
         re.IGNORECASE,
     )
-    return Management(kind="pause", target=match[1].strip()) if match else None
+    if not match:
+        return None
+    target = match[1].strip()
+    if target.startswith(("«", "“", '"')):
+        target = target[1:-1].strip()
+    return Management(kind="pause", target=target) if target else None
 
 
 def _rules(owner_id: str):

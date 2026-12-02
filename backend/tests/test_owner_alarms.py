@@ -259,8 +259,15 @@ async def test_private_bounded_list_is_not_context_for_next_quote(setup, monkeyp
         async def complete(self, run_id, request, messages, **kwargs):
             if messages[-1].role == "tool":
                 data = json.loads(messages[-1].content)
-                assert data["has_more"] and [row["id"] for row in data["items"]] == ["timer-0"]
-                self.response = SimpleNamespace(text=data["items"][0]["title"], tool_calls=())
+                if data["has_more"]:
+                    assert [row["id"] for row in data["items"]] == ["timer-0"]
+                    self.response = SimpleNamespace(text="", tool_calls=({
+                        "name": "list_alarms", "id": "next",
+                        "input": {"limit": 1, "after_id": data["next_after_id"]},
+                    },))
+                else:
+                    assert data["next_after_id"] is None and [row["id"] for row in data["items"]] == ["timer-1"]
+                    self.response = SimpleNamespace(text=data["items"][0]["title"], tool_calls=())
             return await super().complete(run_id, request, messages, **kwargs)
 
     edits = []
@@ -278,7 +285,7 @@ async def test_private_bounded_list_is_not_context_for_next_quote(setup, monkeyp
     await service.poll_once(integration_id, timeout=0)
     await dialogue.personal_iteration(integration_id)
     await dialogue.wait_for_personal_turns()
-    assert any(chat == OWNER and "PRIVATE-TIMER-0" in text for chat, text in edits)
+    assert any(chat == OWNER and "PRIVATE-TIMER-1" in text for chat, text in edits)
     model.requests.clear()
     model.response = SimpleNamespace(text="OK", tool_calls=())
     fake.updates = [ordinary(2, "Покажи таймеры", reply_to_message={"text": "Чужая цитата"})]
