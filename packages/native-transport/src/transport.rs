@@ -5266,7 +5266,10 @@ mod tests {
         assert!(ok("POST", "/api/v1/focus/sessions/abc123/pause"));
         assert!(ok("GET", "/api/v1/notes/abc123/revisions"));
         assert!(ok("POST", "/api/v1/mail/messages/abc123/task-suggestion"));
-        assert!(!ok("POST", "/api/v1/mail/messages/abc123/task-suggestion/extra"));
+        assert!(!ok(
+            "POST",
+            "/api/v1/mail/messages/abc123/task-suggestion/extra"
+        ));
         assert!(!ok("GET", "/api/v1/mail/messages/abc123/task-suggestion"));
         // wrong method, auth/device/sync/credential routes, traversal and extra segments
         assert!(!ok("GET", "/api/v1/integrations/telegram/connect"));
