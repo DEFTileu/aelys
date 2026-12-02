@@ -1,5 +1,6 @@
 """Verified private owner input through the durable queue, including restart and rebind."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -240,6 +241,38 @@ async def test_private_owner_cancel_deferred_dm(setup, monkeypatch, prompt, quot
     await deliver_alarms(later)
     assert {text for _, text, _ in fake.sent if text in {"Чай", "Каша"}} == (
         {"Каша"} if cancelled else {"Чай", "Каша"})
+
+
+async def test_telegram_cancellation_stays_bound_while_model_waits(setup, monkeypatch):
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    due = datetime.now(UTC) + timedelta(hours=1)
+    async with sessions() as db:
+        owner = (await db.get_one(TelegramIntegration, integration_id)).owner_id
+        db.add(OwnerAlarm(id="first-tea", owner_id=owner, kind="timer", title="Чай", notify_at=due))
+        await db.commit()
+
+    model = Service()
+    model.started, model.gate = asyncio.Event(), asyncio.Event()
+    model.response = SimpleNamespace(text="", tool_calls=({"name": "cancel_alarm", "id": "cancel", "input": {}},))
+    monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, "Отмени таймер Чай")]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    try:
+        await asyncio.wait_for(model.started.wait(), timeout=5)
+        await deliver_alarms(due)
+        async with sessions() as db:
+            db.add(OwnerAlarm(id="second-tea", owner_id=owner, kind="timer", title="Чай",
+                              notify_at=due + timedelta(hours=1)))
+            await db.commit()
+    finally:
+        model.gate.set()
+        await dialogue.wait_for_personal_turns()
+
+    async with sessions() as db:
+        assert (await db.get_one(OwnerAlarm, "first-tea")).notified
+        assert (await db.get_one(OwnerAlarm, "second-tea")).cancel_key is None
 
 
 async def test_private_bounded_list_is_not_context_for_next_quote(setup, monkeypatch):

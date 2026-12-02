@@ -452,12 +452,13 @@ def gate_writes(registry: ToolRegistry, db: AsyncSession, owner_id: str, *, conv
             if tool == "cancel_alarm":
                 from uuid import NAMESPACE_URL, uuid5
 
-                from .alarm_management import resolve_target
+                from .alarm_management import target_is_current
                 action_id = str(uuid5(NAMESPACE_URL, f"aelys:{owner_id}:{message_id}:cancel-alarm"))
                 existing = await db.get(AIAction, action_id)
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status}
-                arguments = await resolve_target(db, owner_id, arguments)
+                if not await target_is_current(db, owner_id, arguments):
+                    raise ValueError("Alarm expired, changed, or already delivered")
             title, summary, items = await _describe(db, owner_id, tool, arguments)
             action = AIAction(id=action_id, owner_id=owner_id, conversation_id=conversation_id, run_id=run_id, message_id=message_id,
                               tool=tool, arguments_json=dict(arguments), title=title, summary=summary, items_json=items, status="pending")

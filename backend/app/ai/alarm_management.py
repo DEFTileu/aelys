@@ -97,35 +97,52 @@ def describe(alarm: OwnerAlarm, timezone: str) -> dict[str, Any]:
     ).model_dump()
 
 
-async def resolve_target(db: AsyncSession, owner_id: str, args: Mapping[str, Any]) -> dict[str, Any]:
+async def _requested_alarm(db: AsyncSession, owner_id: str, command: re.Match[str],
+                           timezone: str, at: datetime) -> dict[str, Any] | None:
+    kind, selector = command.groups()
     query = select(OwnerAlarm).where(
         OwnerAlarm.owner_id == owner_id,
-        OwnerAlarm.kind == args["kind"],
+        OwnerAlarm.kind == ("timer" if kind.casefold() in {"таймер", "timer"} else "alarm"),
         pending(datetime.now(UTC)),
-    )
-    if day := args.get("local_date"):
-        query = query.where(_on_local_day(day, ZoneInfo(args["timezone"])))
-    if selector := args["selector"]:
-        query = query.where(or_(OwnerAlarm.id == selector, OwnerAlarm.title == selector))
-    query = query.execution_options(populate_existing=True)
-    if args.get("clock") is None:
+    ).execution_options(populate_existing=True)
+    zone = ZoneInfo(timezone)
+    wall = None
+    if selector:
+        selector = selector.strip()
+        if (selector[:1], selector[-1:]) in {("«", "»"), ('"', '"'), ("“", "”")}:
+            selector = selector[1:-1]
+            if not selector.strip():
+                return None
+        elif clock := _CLOCK.fullmatch(selector):
+            wall = (int(clock["hour"]), int(clock["minute"]))
+            if day := clock["day"]:
+                query = query.where(_on_local_day(_local_date(day, at, zone), zone))
+        if wall is None:
+            query = query.where(or_(OwnerAlarm.id == selector, OwnerAlarm.title == selector))
+    if wall is None:
         matches = list(await db.scalars(query.limit(2)))
     else:
         matches = []
-        zone = ZoneInfo(args["timezone"])
         rows = await db.stream_scalars(query.execution_options(yield_per=64))
         try:
             async for row in rows:
                 local = utc(row.notify_at).astimezone(zone)
-                if (local.hour, local.minute) == args["clock"]:
+                if (local.hour, local.minute) == wall:
                     matches.append(row)
                     if len(matches) == 2:
                         break
         finally:
             await rows.close()
-    if len(matches) != 1:
-        raise ValueError("No unique pending alarm. Ask the owner for the exact title or ID.")
-    return describe(matches[0], args["timezone"])
+    return describe(matches[0], timezone) if len(matches) == 1 else None
+
+
+def pending_target(owner_id: str, target: Mapping[str, Any]) -> ColumnElement[bool]:
+    return and_(OwnerAlarm.owner_id == owner_id, OwnerAlarm.id == target["id"],
+                OwnerAlarm.version == target["version"], pending(datetime.now(UTC)))
+
+
+async def target_is_current(db: AsyncSession, owner_id: str, target: Mapping[str, Any]) -> bool:
+    return await db.scalar(select(OwnerAlarm.id).where(pending_target(owner_id, target))) is not None
 
 
 async def has_alarm_grant(db: AsyncSession, owner_id: str, conversation_id: str) -> bool:
@@ -138,7 +155,7 @@ async def has_alarm_grant(db: AsyncSession, owner_id: str, conversation_id: str)
     )
 
 
-def management_registry(
+async def management_registry(
     db: AsyncSession,
     owner_id: str,
     *,
@@ -203,32 +220,20 @@ def management_registry(
         )
         return registry
 
+    # Resolve the owner's wording before inference. A later alarm can have the same name and time.
+    target = await _requested_alarm(db, owner_id, match, timezone, received_at) if match else None
+    if job and target is None:
+        prior = await db.scalar(select(OwnerAlarm).where(OwnerAlarm.owner_id == owner_id, OwnerAlarm.cancel_key == job.id))
+        if prior:
+            target = describe(prior, timezone)
+
     def validate(args: Mapping[str, Any]) -> Mapping[str, Any]:
         if approved_action:
             return AlarmTarget.model_validate(args).model_dump()
         NoArguments.model_validate(args)
-        assert match
-        kind, selector = match.groups()
-        wall = None
-        local_date = None
-        if selector:
-            selector = selector.strip()
-            if (selector[:1], selector[-1:]) in {("«", "»"), ('"', '"')}:
-                selector = selector[1:-1]
-                if not selector.strip():
-                    raise ValueError("Provide the exact alarm title or ID")
-            elif clock := _CLOCK.fullmatch(selector):
-                wall = (int(clock["hour"]), int(clock["minute"]))
-                if clock["day"]:
-                    local_date = _local_date(clock["day"], received_at, ZoneInfo(timezone))
-                selector = None
-        return {
-            "kind": "timer" if kind.lower() in {"таймер", "timer"} else "alarm",
-            "selector": selector,
-            "timezone": timezone,
-            "clock": wall,
-            "local_date": local_date,
-        }
+        if target is None:
+            raise ValueError("No unique pending alarm. Ask the owner for the exact title or ID.")
+        return target
 
     async def cancel(args: Mapping[str, Any]) -> Mapping[str, Any]:
         if job:
@@ -255,16 +260,10 @@ def management_registry(
                 "id": prior.id,
                 "state": "telegram_cancelled" if prior.notified else "cancelled",
             }
-        target = args if approved_action else await resolve_target(db, owner_id, args)
         row = (
             await db.execute(
                 update(OwnerAlarm)
-                .where(
-                    OwnerAlarm.id == target["id"],
-                    OwnerAlarm.owner_id == owner_id,
-                    OwnerAlarm.version == target["version"],
-                    pending(datetime.now(UTC)),
-                )
+                .where(pending_target(owner_id, args))
                 .values(cancel_key=key, telegram_at=None, version=OwnerAlarm.version + 1)
                 .returning(OwnerAlarm.id, OwnerAlarm.notified)
             )

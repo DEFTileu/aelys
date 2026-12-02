@@ -405,8 +405,8 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             from app.ai.alarm_management import management_registry
             alarm_tools = None
             if not file_turn and not job.quote and "tasks.read" in scopes:
-                alarm_tools = management_registry(db, owner_id, prompt=trusted_text, timezone=timezone,
-                                                  at=job.owner_message_at or job.created_at, job=job)
+                alarm_tools = await management_registry(db, owner_id, prompt=trusted_text, timezone=timezone,
+                                                        at=job.owner_message_at or job.created_at, job=job)
                 registry = alarm_tools or registry
             trigger: OwnerTrigger = 'telegram_text'
             if file_turn:

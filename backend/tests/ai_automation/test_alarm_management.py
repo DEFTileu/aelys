@@ -110,6 +110,35 @@ async def test_cancel_card_rechecks_state_and_grant(tmp_path, monkeypatch, outco
             assert (await db.get_one(OwnerAlarm, "other")).cancel_key is None
 
 
+async def test_app_never_proposes_replacement_created_during_generation(tmp_path, monkeypatch):
+    async with chat(tmp_path, monkeypatch, [[tool_use("cancel_alarm", "cancel")], []]) as (client, script, sessions):
+        chat_id = (await client.post("/api/v1/ai/conversations", json={})).json()["id"]
+        due = datetime.now(UTC) + timedelta(hours=1)
+        async with sessions() as db:
+            owner = await db.scalar(select(User.id))
+            db.add(OwnerAlarm(id="first", owner_id=owner, kind="timer", title="Чай", notify_at=due))
+            await db.commit()
+
+        original_stream = script.stream
+
+        async def after_delivery(*args, **kwargs):
+            if not script.requests:
+                await deliver_alarms(due)
+                async with sessions() as db:
+                    db.add(OwnerAlarm(id="replacement", owner_id=owner, kind="timer", title="Чай",
+                                      notify_at=due + timedelta(hours=1)))
+                    await db.commit()
+            async for event in original_stream(*args, **kwargs):
+                yield event
+
+        monkeypatch.setattr(script, "stream", after_delivery)
+        events = await run(client, chat_id, "Отмени таймер Чай", "same-name")
+        assert not payloads(events, "ai.action.proposed")
+        assert "error" in payloads(events, "ai.tool.result")[0]["result"]
+        async with sessions() as db:
+            assert (await db.get_one(OwnerAlarm, "replacement")).cancel_key is None
+
+
 @pytest.mark.parametrize("guard", ["attachment", "disabled", "other-owner", "ambiguous", "empty-title"])
 async def test_app_does_not_offer_or_select_unauthorized_alarm(tmp_path, monkeypatch, guard):
     from test_ai_chat_design import encode

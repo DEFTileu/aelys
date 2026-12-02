@@ -72,7 +72,7 @@ def tool_specs(case: dict[str, Any]) -> list[dict]:
     registry = personal_tool_registry(db, "owner", "run", at=at, allow_alarm=alarm)
     names = [case["tool"]]
     if case["tool"] in {"list_alarms", "cancel_alarm"}:
-        alarms = alarm_registry(db, "owner", prompt=case["input"], timezone=case["timezone"], at=at)
+        alarms = asyncio.run(alarm_registry(db, "owner", prompt=case["input"], timezone=case["timezone"], at=at))
         if alarms is None:
             raise ValueError("Owner input did not grant alarm management")
         registry = alarms
