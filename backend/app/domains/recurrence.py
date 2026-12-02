@@ -57,15 +57,16 @@ def recurrence_starts(starts_at: datetime, timezone_name: str, rule: str | None)
 
 
 def occurrences(starts_at: datetime, ends_at: datetime, timezone_name: str, rule: str | None,
-                window_start: datetime, window_end: datetime) -> list[tuple[datetime, datetime]]:
-    """Keep start wall time across DST and preserve the event's elapsed duration."""
+                window_start: datetime, window_end: datetime, *, all_day: bool = False) -> list[tuple[datetime, datetime]]:
+    """All-day repeats keep local date boundaries. Timed repeats keep elapsed duration."""
     start, end, lower, upper = map(utc, (starts_at, ends_at, window_start, window_end))
-    duration = end - start
+    wall_zone = ZoneInfo(timezone_name) if all_day and rule else None
+    duration = end.astimezone(wall_zone) - start.astimezone(wall_zone) if wall_zone else end - start
     result: list[tuple[datetime, datetime]] = []
     for instant in recurrence_starts(start, timezone_name, rule):
         if instant >= upper:
             break
-        finish = instant + duration
+        finish = utc(instant.astimezone(wall_zone) + duration) if wall_zone else instant + duration
         if finish > lower:
             result.append((instant, finish))
             if len(result) > MAX_OCCURRENCES:

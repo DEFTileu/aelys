@@ -457,6 +457,28 @@ async def test_yesterday_task_turn_filters_old_records_and_returns_evidence(setu
     assert result.steps == 2 and result.text == 'Recorded deadline yesterday'
 
 
+@pytest.mark.parametrize("first, end, following, following_end", [
+    ("2026-10-25T00:00-04:00", "2026-10-26T00:00-04:00",
+     "2026-11-01T00:00-04:00", "2026-11-02T00:00-05:00"),
+    ("2026-03-01T00:00-05:00", "2026-03-02T00:00-05:00",
+     "2026-03-08T00:00-05:00", "2026-03-09T00:00-04:00"),
+])
+async def test_all_day_repeat_ends_at_local_midnight(setup, first, end, following, following_end):
+    from app.ai.calendar_tools import register_free_time
+
+    zone = "America/New_York"
+    await invoke(setup, "create_event", {"title": "Sunday", "starts_at": first, "ends_at": end,
+                                        "timezone": zone, "all_day": True, "rrule": "FREQ=WEEKLY;COUNT=2"})
+    register_free_time(setup.registry, setup.db, "owner")
+    boundary = datetime.fromisoformat(following_end).astimezone(UTC)
+    upper = boundary + timedelta(hours=1)
+    args = {"starts_at": following, "ends_at": upper.isoformat()}
+    occurrence, = (await invoke(setup, "read_calendar", args))["items"]
+    assert datetime.fromisoformat(occurrence["ends_at"]) == boundary
+    free = await invoke(setup, "find_free_time", {**args, "duration_minutes": 30})
+    assert free["intervals"] == [{"starts_at": boundary.isoformat(), "ends_at": upper.isoformat()}]
+
+
 async def test_free_time_uses_complete_owner_projection_across_dst(setup, monkeypatch):
     from app.ai import calendar_tools
 
