@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 from app.core import db
@@ -218,6 +219,15 @@ async def test_rate_limit_is_owner_scoped_and_persisted(automation_client):
             "rate_limited",
         }
         assert await session.scalar(select(func.count()).select_from(Task)) == 1
+        completed = next(item for item in executions if item.run_status == "completed")
+        completed.started_at -= timedelta(hours=2)
+        await session.commit()
+
+    after_window = await client.post(
+        "/api/v1/automations/dispatch", headers=headers,
+        json={"event_id": "rate-three", "event_kind": "task.created", "payload": {}},
+    )
+    assert after_window.json()["results"][0]["status"] == "completed"
 
 
 @pytest.mark.asyncio

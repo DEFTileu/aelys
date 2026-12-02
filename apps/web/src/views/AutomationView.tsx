@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { CircleHelp } from 'lucide-react'
 import type { AutomationDraft, AutomationRule, AutomationRuleIn, AutomationRun, AutomationRunStatus } from '@aelys/shared'
 import { ApiError, OfflineWriteUnavailableError } from '@aelys/shared'
-import { ArrowRight, Bell, Check, NotebookText, Shield, Sparkles, SquareCheck, Workflow, X, Zap, type AelysIconComponent } from '../icons'
+import { ArrowRight, Bell, Check, Clock, MessageSquareText, NotebookText, Shield, Sparkles, SquareCheck, Workflow, X, Zap, type AelysIconComponent } from '../icons'
 import { StateCard } from '../components/StateCard'
 import { getSharedApiClient } from '../lib/api'
 import { useIsMobile } from '../lib/useIsMobile'
@@ -23,13 +23,24 @@ const SOURCE = { structured: 'Built from your structured rule.', ai: 'Drafted by
 // Only the trigger and action kinds the backend engine supports; anything else shows its raw kind.
 const TRIGGERS: Record<string, { label: string; Icon: AelysIconComponent }> = {
   'task.created': { label: 'Task created', Icon: SquareCheck }, 'task.completed': { label: 'Task completed', Icon: SquareCheck }, 'note.created': { label: 'Note created', Icon: NotebookText },
+  'telegram.message': { label: 'Telegram message', Icon: MessageSquareText }, 'telegram.mention': { label: 'Telegram mention', Icon: MessageSquareText },
+  'schedule.once': { label: 'Scheduled time', Icon: Clock }, 'schedule.daily': { label: 'Every day', Icon: Clock },
 }
-const ACTIONS: Record<string, { label: string; Icon: AelysIconComponent }> = { create_task: { label: 'Create task', Icon: SquareCheck }, create_notification: { label: 'Send notification', Icon: Bell } }
+const ACTIONS: Record<string, { label: string; Icon: AelysIconComponent }> = { create_task: { label: 'Create task', Icon: SquareCheck }, create_notification: { label: 'Send notification', Icon: Bell }, run_personal_agent: { label: 'Ask your personal agent', Icon: Sparkles } }
 const TEMPLATES: readonly { name: string; summary: string; rule: AutomationRuleIn }[] = [
   { name: 'Celebrate finished tasks', summary: 'Task completed → notification', rule: { name: 'Celebrate finished tasks', trigger_kind: 'task.completed', conditions: {}, actions: [{ kind: 'create_notification', args: { title: 'Task done', body: 'Nice work.' } }], policy_ref: 'safe', rate_limit: {} } },
   { name: 'Follow up on notes', summary: 'Note created → task to review it', rule: { name: 'Follow up on notes', trigger_kind: 'note.created', conditions: {}, actions: [{ kind: 'create_task', args: { title: 'Review new note' } }], policy_ref: 'safe', rate_limit: {} } },
+  ...[
+    ['Plan a new task', 'task.created', 'Suggest a concrete first step for this task.'],
+    ['Reflect on a finished task', 'task.completed', 'Suggest one follow-up to consider after completing this task.'],
+    ['Explore a new note', 'note.created', 'Suggest one question to explore based on the note title.'],
+  ].map(([name, trigger_kind, instruction]) => ({
+    name, summary: 'Share the title with your AI provider and save the reply in Chat.',
+    rule: { name, trigger_kind, actions: [{ kind: 'run_personal_agent', args: { instruction, include_title: true } }],
+      policy_ref: 'personal_agent', rate_limit: { max_executions: 10, window_seconds: 86400 } },
+  })),
 ]
-const STEPS = [['When', 'Pick what starts it: a task or a note being created or completed.'], ['Then', 'Pick one action. Aelys only does what the policy allows.'], ['Review', 'See the rule as a sentence before it goes live. Pause it any time.']] as const
+const STEPS = [['When', 'Choose a task or note event. For a schedule or a Telegram chat, describe the trigger in AI Chat.'], ['Then', 'Choose what the agent should do and which sources it may read.'], ['Review', 'Review the rule and pause it here at any time.']] as const
 const errorText = (error: unknown, fallback: string) => error instanceof ApiError || error instanceof OfflineWriteUnavailableError ? `${error.code}: ${error.message}` : fallback
 // Show only the kind of each action, never its payload.
 const actionKind = (rule: AutomationRuleIn) => {
@@ -45,9 +56,27 @@ const actionChip = (rule: AutomationRuleIn) => {
 }
 const when = (iso: string) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
+function triggerDetail({ trigger_kind, conditions }: AutomationRuleIn) {
+  if (!conditions) return ''
+  if (trigger_kind === 'schedule.once' && typeof conditions.at === 'string' && Number.isFinite(Date.parse(conditions.at))) return when(conditions.at)
+  if (trigger_kind === 'schedule.daily' && typeof conditions.time === 'string' && typeof conditions.timezone === 'string') return `${conditions.time} ${conditions.timezone}`
+  if ((trigger_kind === 'telegram.message' || trigger_kind === 'telegram.mention') && typeof conditions.chat_id === 'number') return `chat ${conditions.chat_id}`
+  return ''
+}
+
+function triggerLabel(rule: AutomationRuleIn) {
+  if (rule.trigger_kind === 'telegram.mention') {
+    if (rule.conditions?.mention_target === 'owner') return 'Someone mentions you on Telegram'
+    if (rule.conditions?.mention_target === 'bot') return 'Someone mentions your Telegram bot'
+    return 'Someone mentions you or your Telegram bot'
+  }
+  return TRIGGERS[rule.trigger_kind]?.label ?? rule.trigger_kind
+}
+
 function Sentence({ rule, policy }: { rule: AutomationRuleIn; policy?: string }) {
   const trigger = TRIGGERS[rule.trigger_kind]; const TriggerIcon = trigger?.Icon ?? Zap; const action = actionChip(rule)
-  return <div className="au-sentence"><b>When</b><span className="au-chip au-chip--when"><TriggerIcon size={14} aria-hidden="true" />{trigger?.label ?? rule.trigger_kind}</span><ArrowRight size={14} className="au-arrow" aria-hidden="true" />
+  const detail = triggerDetail(rule)
+  return <div className="au-sentence"><b>When</b><span className="au-chip au-chip--when"><TriggerIcon size={14} aria-hidden="true" />{triggerLabel(rule)}{detail && ` · ${detail}`}</span><ArrowRight size={14} className="au-arrow" aria-hidden="true" />
     <b>Then</b><span className="au-chip au-chip--then"><action.Icon size={14} aria-hidden="true" />{action.label}</span>
     {policy && <span className="au-chip au-chip--policy"><Shield size={12} aria-hidden="true" />{policy}</span>}</div>
 }

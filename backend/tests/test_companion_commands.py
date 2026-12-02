@@ -117,13 +117,14 @@ async def test_lost_mode_hides_server_data_and_denies_actions_until_turned_off(p
         owner_id = client.get(f'{B}/me', headers=bearer(owner)).json()['id']
         async with db.SessionLocal() as session:
             note = Notification(owner_id=owner_id, kind='task.due', title='Pay rent')
-            session.add_all([note, Task(owner_id=owner_id, title='Report', due_at=datetime.now(UTC) + timedelta(hours=3), status='todo'),
-                             Task(owner_id=owner_id, title='Late', due_at=datetime.now(UTC) - timedelta(hours=3), status='todo')])
+            now = datetime.now(UTC)
+            session.add_all([note, Task(owner_id=owner_id, title='Report', due_at=now + timedelta(days=2), status='todo'),
+                             Task(owner_id=owner_id, title='Late', due_at=now - timedelta(days=2), status='todo')])
             await session.commit()
             note_id = note.id
         normal = client.get(f'{B}/companion/snapshot', headers=headers).json()
         assert normal['next_task']['title'] == 'Report' and normal['overdue_count'] == 1 and normal['unread_count'] == 1 and len(normal['notices']) == 1
-        assert [t['title'] for t in normal['tasks_today']] == ['Report', 'Late']  # lists reach the board; gone in lost mode
+        assert [t['title'] for t in normal['tasks_today']] == ['Late']
 
         with board(client, token) as socket:
             assert client.put(url(device_id, '/lost-mode'), json=LOST_ON, headers=bearer(owner)).json()['delivered'] is True
@@ -147,6 +148,7 @@ async def test_lost_mode_hides_server_data_and_denies_actions_until_turned_off(p
             assert socket.receive_json()['name'] == 'lost_mode'
             restored = socket.receive_json()['snapshot']
             assert restored['next_task']['title'] == 'Report' and restored['overdue_count'] == 1 and len(restored['notices']) == 1
+            assert [t['title'] for t in restored['tasks_today']] == ['Late']
             assert client.get(f'{B}/companion/snapshot', headers=headers).json()['next_task']['title'] == 'Report'
             again = {'id': str(uuid.uuid4()), 'kind': 'notification.read', 'payload': {'notification_id': note_id}}
             assert client.post(f'{B}/companion/actions', headers=headers, json=again).json()['ok'] is True

@@ -41,6 +41,7 @@ from app.ai.models import (
     RoutingRequest,
     TaskKind,
 )
+from app.ai.owner_agent import memory_request_scopes
 from app.ai.policy import ServerPolicyEngine
 from app.ai.router import supports_tool_calling
 from app.ai.tools import ToolRegistry
@@ -68,7 +69,6 @@ from .telegram_answer_format import TELEGRAM_ANSWER_STYLE, presented_answer_mess
 from .telegram_command_errors import error_code
 from .telegram_models import TelegramGuestJob, TelegramIntegration
 from .telegram_personal import authorize
-from .telegram_personal_dialogue import _MEMORY_REQUEST, _trusted_owner_text
 from .telegram_transport import TelegramError
 from .telegram_turn_progress import (
     CANCELLED,
@@ -236,16 +236,19 @@ def parse_guest_invocation(message: Mapping[str, Any], bot_username: str | None)
     return ParsedGuestInvocation(prompt_text=prompt_text, quote=quote, tools_unlocked=tools_unlocked)
 
 
+def _trusted_owner_text(text: str) -> str:
+    # Inline quotation and code are data too, even when embedded in owner text.
+    text = re.sub(r'```[\s\S]*?```|`[^`]*`', ' ', text)
+    text = re.sub(r'(?m)^\s*>[^\n]*', ' ', text)
+    text = re.sub(r'''"[^"]*"|«[^»]*»|“[^”]*”|(?<!\w)'[^']*'(?!\w)''', ' ', text)
+    return text
+
+
 def guest_scopes(prompt_text: str, *, tools_unlocked: bool) -> frozenset[str]:
     """Return allowed personal scopes for a Guest Mode turn."""
     if not tools_unlocked:
         return frozenset()
-    scopes = set(_GUEST_READ_SCOPES | _GUEST_WRITE_SCOPES)
-    for request in _MEMORY_REQUEST.finditer(_trusted_owner_text(prompt_text)):
-        scopes.add(
-            "memory.remember" if request["verb"].casefold() in {"запомни", "remember"} else "memory.forget"
-        )
-    return frozenset(scopes)
+    return _GUEST_READ_SCOPES | _GUEST_WRITE_SCOPES | memory_request_scopes(prompt_text)
 
 
 def _guest_system_prompt(timezone: str, *, tools_unlocked: bool, supports_tools: bool = True) -> str:

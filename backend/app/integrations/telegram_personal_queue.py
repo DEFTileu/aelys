@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from .telegram_models import TelegramIntegration, TelegramPersonalJob
-from .telegram_personal import authorize
+from .telegram_personal import authorize, new_owner_conversation
 
 logger = logging.getLogger(__name__)
 INTERRUPTED = 'AI_INTERRUPTED'
@@ -88,7 +88,8 @@ async def enqueue_owner_message(db: AsyncSession, item: TelegramIntegration,
     conversation = (await db.execute(select(AIConversation).where(
         AIConversation.id == active.personal_conversation_id, AIConversation.owner_id == active.owner_id,
         AIConversation.deleted_at.is_(None),
-    ))).scalar_one_or_none() if active.personal_conversation_id else None
+    ).with_for_update())).scalar_one_or_none() if active.personal_conversation_id else None
+    previous_sources = None
     if conversation is not None:
         latest = await db.scalar(select(AIMessage.created_at).where(
             AIMessage.conversation_id == conversation.id,
@@ -101,20 +102,35 @@ async def enqueue_owner_message(db: AsyncSession, item: TelegramIntegration,
             except (OverflowError, OSError, ValueError):
                 pass
         if latest is not None and sent_at - utc(latest) > timedelta(hours=6):
+            previous_sources = conversation.tool_scope_json
             conversation = None
     if conversation is None:
-        conversation = AIConversation(owner_id=active.owner_id, title='Telegram assistant')
+        conversation = new_owner_conversation(active.owner_id)
+        if previous_sources is not None:
+            conversation.tool_scope_json = previous_sources
         db.add(conversation)
         await db.flush()
         active.personal_conversation_id = conversation.id
         active.version += 1
         await db.flush()
     reply = message.get('reply_to_message')
-    quote = reply.get('text') if isinstance(reply, dict) else None
+    explicit_quote = message.get('quote')
+    quote = explicit_quote.get('text') if isinstance(explicit_quote, dict) else None
+    if not quote and isinstance(reply, dict):
+        quote = reply.get('text') or reply.get('caption')
+    if not quote and (reply or explicit_quote or message.get('external_reply') or any(
+        isinstance(entity, dict) and entity.get('type') in {'blockquote', 'expandable_blockquote'}
+        for entity in message.get('entities') or []
+    )):
+        quote = 'Quoted Telegram message'
     message_id = message.get('message_id')
+    sent = message.get('date')
+    sent_at = datetime.fromtimestamp(sent, UTC) if type(sent) is int and 0 < sent <= at.timestamp() else None
     await db.execute(_insert(db, TelegramPersonalJob).values(
         owner_id=active.owner_id, integration_id=active.id, telegram_update_id=update_id,
+        recipient_telegram_id=sender['id'], recipient_bot_id=active.bot_id,
         telegram_message_id=message_id if _integer(message_id) else None,
+        message_sent_at=sent_at,
         text=content, quote=quote[:4096] if isinstance(quote, str) else None,
         input_kind=media.kind if media else 'text', media_metadata=json.dumps(asdict(media)) if media else None,
         conversation_id=conversation.id,
@@ -216,20 +232,23 @@ async def notify_interrupted_personal_jobs(integration_id: str) -> None:
                 TelegramPersonalJob.error_code == INTERRUPTED, TelegramPersonalJob.recovery_notice_sent.is_(False),
                 TelegramPersonalJob.deleted_at.is_(None),
             ).values(recovery_notice_sent=True, version=TelegramPersonalJob.version + 1)
-                .returning(TelegramPersonalJob.id).execution_options(synchronize_session=False))
-            if claimed.scalar_one_or_none() is None:
+                .returning(TelegramPersonalJob.recipient_telegram_id, TelegramPersonalJob.recipient_bot_id)
+                .execution_options(synchronize_session=False))
+            recipient = claimed.one_or_none()
+            if recipient is None:
                 await db.rollback()
                 continue
             await db.execute(_insert(db, Notification).values(
                 owner_id=item.owner_id, kind='telegram.personal.interrupted', title='Assistant request interrupted',
                 body=None, data_json={'job_id': job_id}, dedup_key=f'telegram-personal-interrupted:{job_id}',
             ).on_conflict_do_nothing(index_elements=['dedup_key']))
-            token, chat_id = item.encrypted_token, item.owner_telegram_id
+            token = item.encrypted_token
+            chat_id, bot_id = recipient
             # Crash/timeout after this commit may lose the DM; it must not retry.
             await db.commit()
             await db.refresh(item)
             if (not item.enabled or item.deleted_at or item.encrypted_token != token
-                    or item.owner_telegram_id != chat_id):
+                    or not chat_id or item.owner_telegram_id != chat_id or item.bot_id != bot_id):
                 continue
             try:
                 authorize(item, 'telegram.notify_owner', external=True)

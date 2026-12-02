@@ -381,8 +381,8 @@ async def test_poll_failure_rolls_back_message_and_receipt_together(setup, monke
     assert await service.poll_once(item["id"], timeout=0) == 1
     fake.updates = [message(2)]
     original = service.ingest_update
-    async def fail_after_write(session, integration, payload, telegram):
-        await original(session, integration, payload, telegram)
+    async def fail_after_write(session, integration, payload, telegram, **kwargs):
+        await original(session, integration, payload, telegram, **kwargs)
         raise RuntimeError("injected failure")
     monkeypatch.setattr(service, "ingest_update", fail_after_write)
     with pytest.raises(RuntimeError):
@@ -563,6 +563,26 @@ async def test_automatic_reply_is_not_repeated_on_next_cycle(setup, monkeypatch)
     assert generated == [row["id"]] and len(fake.sent) == 1
 
 
+async def enable_test_auto_reply(sessions, integration_id, delay):
+    from app.ai.crypto import encrypt_secret
+    from app.core.models import AIProvider, AIProviderSecret
+
+    async with sessions() as session:
+        integration = await session.get(TelegramIntegration, integration_id)
+        provider = AIProvider(
+            owner_id=integration.owner_id, kind="openrouter", enabled=True,
+            model_policy_json={"default_model": "test-model", "monthly_budget": "20"},
+        )
+        session.add(provider)
+        await session.flush()
+        session.add(AIProviderSecret(provider_id=provider.id, owner_id=integration.owner_id,
+                                     encrypted_value=encrypt_secret("synthetic-provider-secret")))
+        integration.provider_id = provider.id
+        integration.auto_reply = True
+        integration.reply_delay_seconds = delay
+        await session.commit()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('decision_payload,expected_status', [
     ('{"action":"reply","text":"Thank you for your message.","owner_note":null}', 'sent'),
@@ -578,25 +598,12 @@ async def test_automatic_reply_is_not_repeated_on_next_cycle(setup, monkeypatch)
 ])
 async def test_auto_reply_uses_real_ai_harness_and_records_usage(setup, monkeypatch, decision_payload, expected_status):
     from app.ai import api as ai_api
-    from app.ai.crypto import encrypt_secret
     from app.ai.providers import HttpResponse
-    from app.core.models import AIProvider, AIProviderSecret, AIRun
+    from app.core.models import AIRun
 
     client, sessions, fake = setup
     item, row = await seed_message(client, sessions, fake)
-    async with sessions() as session:
-        integration = await session.get(TelegramIntegration, item["id"])
-        provider = AIProvider(
-            owner_id=integration.owner_id, kind="openrouter", enabled=True,
-            model_policy_json={"default_model": "test-model", "monthly_budget": "20"},
-        )
-        session.add(provider)
-        await session.flush()
-        session.add(AIProviderSecret(provider_id=provider.id, owner_id=integration.owner_id,
-                                     encrypted_value=encrypt_secret("synthetic-provider-secret")))
-        integration.provider_id = provider.id
-        integration.auto_reply = True; integration.reply_delay_seconds = 0
-        await session.commit()
+    await enable_test_auto_reply(sessions, item["id"], delay=0)
 
     provider_requests = []
     async def post(self, url, *, headers, json):
@@ -1201,3 +1208,101 @@ async def test_owner_message_to_bot_ignored_as_business_but_personal_and_other_c
         assert len(messages) == 2 and all(row.chat_id == CUSTOMER for row in messages)
         assert len(commands) == 1 and commands[0].kind == 'new' and commands[0].chat_id == CUSTOMER
     assert len(fake.sent) == 1
+
+
+@pytest.mark.parametrize("saw_question", [True, False])
+async def test_poll_fragmented_answers_and_new_request(setup, monkeypatch, saw_question):
+    from app.ai import api as ai_api
+    from app.ai.providers import HttpResponse
+
+    client, sessions, fake = setup
+    integration_id = (await connect(client))["id"]
+    await set_bound(sessions, integration_id)
+    await enable_test_auto_reply(sessions, integration_id, delay=90)
+    captured = []
+    responses = iter(['{"action":"no_reply","text":null,"owner_note":null}',
+                      '{"action":"reply","text":"Yes, this reply is automated.","owner_note":null}'])
+
+    async def post(self, url, *, headers, json):
+        captured.append(json["messages"])
+        return HttpResponse(200, {"choices": [{"message": {"content": next(responses)}}],
+                                  "usage": {"prompt_tokens": 11, "completion_tokens": 7}})
+
+    monkeypatch.setattr(ai_api.HttpxTransport, "post", post)
+    timestamp = int(now().timestamp())
+    question = message(5, "Is the mockup ready?", message_id=44, sender=OWNER)
+    answer = message(7, "Almost", message_id=46)
+    answer["business_message"]["reply_to_message"] = question["business_message"]
+    first = [
+        message(2, "Which item?", message_id=41, sender=OWNER),
+        message(3, "What size?", message_id=42, sender=OWNER),
+        message(4, "Which color?", message_id=43, sender=OWNER),
+        question,
+        message(6, "Medium", message_id=45),
+    ]
+    second = [answer, message(8, "Blue", message_id=47)]
+    for update in [*first, *second]:
+        update["business_message"]["date"] = timestamp
+        update["business_message"]["chat"]["first_name"] = "Sample contact"
+    if not saw_question:
+        first.remove(question)  # Telegram supplies the older owner turn only inside the native reply.
+    fake.updates = [{"update_id": 1, "business_connection": connection()}, *reversed(first)]
+    assert await service.poll_once(integration_id, timeout=0) == len(first) + 1
+    await service.auto_reply_once(integration_id)
+    assert not captured
+    fake.updates = list(reversed(second))
+    assert await service.poll_once(integration_id, timeout=0) == 2
+    after_delay = now() + timedelta(seconds=91)
+    monkeypatch.setattr(service, "now", lambda: after_delay)
+    await service.auto_reply_once(integration_id)
+    assert len(captured) == 1
+    dialogue = captured[0][-7:]
+    assert [m["role"] for m in dialogue] == ["assistant"] * 4 + ["user"] * 3
+    for turn, expected in zip(dialogue, [
+        "[owner manual reply] Which item?", "[owner manual reply] What size?",
+        "[owner manual reply] Which color?", "[owner manual reply] Is the mockup ready?",
+        "Medium", '[reply_to_message_id=44; owner: "Is the mockup ready?"]\nAlmost', "Blue",
+    ], strict=True):
+        assert expected in turn["content"]
+    assert [m for m in dialogue if "reply_to_message_id=" in m["content"]] == [dialogue[-2]]
+    assert not fake.sent
+
+    request = message(9, "Are you an automated responder?", message_id=48)
+    request["business_message"]["date"] = timestamp
+    request["business_message"]["reply_to_message"] = {"message_id": 2}
+    fake.updates = [request]
+    assert await service.poll_once(integration_id, timeout=0) == 1
+    await service.auto_reply_once(integration_id)
+    assert len(captured) == 2
+    assert "[reply_to_message_id=2; target unavailable]\nAre you an automated responder?" in captured[1][-1]["content"]
+    assert [sent[1] for sent in fake.sent] == ["Yes, this reply is automated."]
+
+
+async def test_native_reply_cannot_restore_deleted_or_import_unrelated_owner_text(setup):
+    client, sessions, fake = setup
+    integration_id = (await connect(client))["id"]
+    await set_bound(sessions, integration_id)
+    original = message(2, "Removed owner question", message_id=20, sender=OWNER)["business_message"]
+    deleted = {"update_id": 3, "deleted_business_messages": {
+        "business_connection_id": "business-1", "chat": original["chat"], "message_ids": [20],
+    }}
+    fake.updates = [{"update_id": 1, "business_connection": connection()},
+                    {"update_id": 2, "business_message": original}, deleted]
+    quoted_messages = [
+        original,
+        {**original, "message_id": 21, "chat": {"id": 333, "type": "private"}},
+        {**original, "message_id": 22, "business_connection_id": "another-connection"},
+        {**original, "message_id": 23, "sender_business_bot": {"id": 555}},
+        {**original, "message_id": 24, "date": int((now() - timedelta(days=8)).timestamp())},
+        {**original, "message_id": 25, "forward_origin": {"type": "user"}},
+    ]
+    for index, quoted in enumerate(quoted_messages):
+        answer = message(4 + index, "Confirmed", message_id=40 + index)
+        answer["business_message"]["reply_to_message"] = quoted
+        fake.updates.append(answer)
+    assert await service.poll_once(integration_id, timeout=0) == len(fake.updates)
+    async with sessions() as session:
+        owners = (await session.scalars(select(TelegramBusinessMessage).where(
+            TelegramBusinessMessage.direction == "owner",
+        ))).all()
+        assert len(owners) == 1 and owners[0].deleted_at and not owners[0].text

@@ -154,7 +154,10 @@ class TelegramPersonalJob(Owned):
     __table_args__ = (UniqueConstraint("integration_id", "telegram_update_id", name="uq_telegram_personal_job_update"),)
     integration_id: Mapped[str] = mapped_column(String(36), ForeignKey("telegram_integrations.id"), index=True)
     telegram_update_id: Mapped[int] = mapped_column(BigInteger)
+    recipient_telegram_id: Mapped[int | None] = mapped_column(BigInteger)
+    recipient_bot_id: Mapped[int | None] = mapped_column(BigInteger)
     telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    message_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     text: Mapped[str] = mapped_column(EncryptedText(), default="")
     quote: Mapped[str | None] = mapped_column(EncryptedText())
     input_kind: Mapped[str] = mapped_column(String(16), default="text", server_default="text")
@@ -166,6 +169,17 @@ class TelegramPersonalJob(Owned):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(80))
     recovery_notice_sent: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
+
+    @property
+    def owner_message_at(self) -> datetime:
+        return self.message_sent_at or self.created_at
+
+    def bound_to(self, item: TelegramIntegration) -> bool:
+        return bool(item.enabled and not item.deleted_at and item.encrypted_token and not self.deleted_at
+                    and self.integration_id == item.id and self.owner_id == item.owner_id
+                    and self.recipient_telegram_id and self.recipient_telegram_id == item.owner_telegram_id
+                    and self.recipient_bot_id == item.bot_id)
 
 
 class TelegramChatSend(Owned):
@@ -263,3 +277,28 @@ class TelegramGroupMessage(Base):
     queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     run_id: Mapped[str | None] = mapped_column(ForeignKey("ai_runs.id"))
+
+
+class TelegramAgentEnrollment(Base):
+    __tablename__ = "telegram_agent_enrollments"
+
+    rule_id: Mapped[str] = mapped_column(ForeignKey("automation_rules.id", ondelete="CASCADE"), primary_key=True)
+    generation: Mapped[str] = mapped_column(String(36))
+    integration_id: Mapped[str] = mapped_column(ForeignKey("telegram_integrations.id", ondelete="CASCADE"), index=True)
+    bot_id: Mapped[int] = mapped_column(BigInteger)
+    recipient_id: Mapped[int] = mapped_column(BigInteger)
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TelegramAgentReply(Base):
+    __tablename__ = "telegram_agent_replies"
+
+    execution_id: Mapped[str] = mapped_column(ForeignKey("automation_executions.id", ondelete="CASCADE"), primary_key=True)
+    message_id: Mapped[str] = mapped_column(ForeignKey("ai_messages.id", ondelete="CASCADE"))
+    integration_id: Mapped[str] = mapped_column(ForeignKey("telegram_integrations.id", ondelete="CASCADE"))
+    generation: Mapped[str] = mapped_column(String(36))
+    rule_version: Mapped[int] = mapped_column(Integer)
+    claimed: Mapped[bool] = mapped_column(Boolean, default=False)
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_telegram_agent_replies_pending", "integration_id", "claimed", "execution_id"),)

@@ -203,6 +203,12 @@ GET            /api/v1/automations/{id}/executions
 POST           /api/v1/automations/{id}/dry-run
 ```
 
+Telegram personal-agent rules require one numeric `conditions.chat_id`. For
+`telegram.mention`, set `conditions.mention_target` to `owner` for the bound
+Telegram user or `bot` for the connected bot. Omitting the field matches either
+recipient once per message. Native commands addressed to the bot count as bot
+mentions. Sharing message text with the agent requires `include_event_text`.
+
 ## 9. Versioning and next steps
 
 Generate OpenAPI 3.1 from FastAPI Pydantic models. Define explicit pagination, patch format, ETags/version preconditions, max payload sizes, rate limits, retry semantics and webhook signature checks (Telegram/Gmail where applicable) before code.
@@ -680,7 +686,10 @@ MessageOut adds `reply_message_id` (existing secretary outbound remote ID),
 nullable `reply_to_telegram_message_id` and nullable `media:{kind:photo|voice|audio,
 file_size:number|null}`. File IDs, paths, filenames, bot tokens and download URLs
 are excluded. Received caption/quote reference and encrypted metadata persist in
-Business message storage, under its existing seven-day TTL; raw bytes never do.
+Business message storage under its existing seven-day retention. A native reply
+can supply the original owner question from the same private Business chat.
+The secretary includes the quoted speaker and up to 512 characters from the
+current stored text. An unavailable or deleted target has an explicit marker.
 Business media is visible only to the owner and does not enter AI processing.
 
 `GET /integrations/telegram/messages/{id}/media` returns a bounded binary photo
@@ -715,12 +724,13 @@ there are no new endpoint permissions in the merge revision.
   runs. `PATCH /ai/conversations/{id}` takes `{version?, pinned?, title? (1..80),
   scopes?}`; a stale `version` returns `VERSION_CONFLICT`. Pinning alone keeps
   `updated_at`.
-- Source scopes `tasks.read`, `calendar.read`, `notes.read`, `knowledge.read` live
+- Source scopes `tasks.read`, `calendar.read`, `notes.read`, `knowledge.read` and `chat_history.read` live
   in `tool_scope_json.scopes`. A new chat that omits `tool_scope.scopes` gets
   `tasks.read, calendar.read, notes.read`. Read tools (`list_tasks`, `read_calendar`,
   `read_note`) are offered and authorized only for switched-on sources. No mail or
-  finance scopes exist. A chat with no scopes, or with a selected model that
-  lacks tool calling, answers as plain text. Knowledge questions reject write scopes only.
+  finance scopes exist. A chat with no scopes, or whose selected model lacks tool calling,
+  answers as plain text. Selected-knowledge requests use the selected excerpts even when the conversation also stores read scopes. Combining a knowledge scope with chat attachments returns `VALIDATION_ERROR`.
+- `search_chat_history` accepts a literal `query` of 2–120 characters and a `limit` of 1–10 (default 5). Its `items` contain `conversation_id`, `message_id`, `role` and `excerpt`. Persisted tool events expose the match count. The same conversation source setting applies to private Telegram text and voice, including after idle rotation.
 - Write tools (`create_task`, `update_task`, `complete_task`, `create_note`,
   `create_event`, `create_reminder`) never execute in a run. They persist an
   `ai_actions` row and emit SSE `ai.action.proposed`
@@ -738,7 +748,7 @@ there are no new endpoint permissions in the merge revision.
   CAS with status `failed`/`ACTION_SOURCE_STALE`; approval never reads connector
   tables. Source metadata and expiry are internal, with no new request payload.
 - `ai.tool.requested` / `ai.tool.result` carry `label` ("Read your tasks"),
-  `source` (`tasks|calendar|notes`) and, on results, `detail` ("6 tasks, 2 due this
+  `source` (`tasks|calendar|notes|knowledge|history`) and, on results, `detail` ("6 tasks, 2 due this
   week"). `ai.run.completed` carries `input_tokens`, `output_tokens`, `estimated_cost`.
 - Within a run every step replays the model's own tool calls with their results
   (Claude `tool_use`/`tool_result`, OpenRouter `tool_calls`/`role: tool`; thinking
@@ -991,3 +1001,33 @@ model context and is rechecked before the next completion. A question inherits
 the memory dependencies of its associated answer even when that answer is
 outside the selected page, so revocation also removes question-only history
 results and their derived context. Stored message metadata is not rewritten.
+
+## Personal agent event rules
+
+`POST /api/v1/automations` accepts `run_personal_agent` as the sole action for task creation, task completion, note creation, Telegram messages and mentions, and one-time or daily schedules. A rule can grant `tasks.read`, `notes.read`, `calendar.read`, and `chat_history.read` through `actions[0].args.read_scopes`. Select `delivery: "telegram"` to copy the result to the enrolled owner's private chat. The default destination is AI Chat.
+
+| Trigger | Conditions |
+|---|---|
+| `schedule.once` | `at` is an offset-aware ISO timestamp. Optional `timezone` retains the IANA zone for the agent. |
+| `schedule.daily` | `time` uses `HH:MM` and `timezone` is an IANA zone. |
+| `telegram.message` | `chat_id` is the numeric Telegram chat ID. |
+| `telegram.mention` | `chat_id` selects the chat. Optional `mention_target` selects `owner` or `bot`. |
+
+A task creation rule can include the task title in the agent's prompt.
+
+```json
+{
+  "name": "Plan a new task",
+  "trigger_kind": "task.created",
+  "conditions": {},
+  "actions": [{
+    "kind": "run_personal_agent",
+    "args": {"instruction": "Suggest a first step for this task.", "include_title": true}
+  }],
+  "policy_ref": "personal_agent",
+  "reviewed_draft": true,
+  "rate_limit": {"max_executions": 10, "window_seconds": 86400}
+}
+```
+
+`instruction` accepts 1–2,000 characters. `include_title` defaults to false. The separate `personal_agent` policy permits provider generation for the saved rule. `GET /ai/conversations` and the normal messages endpoint expose the resulting chat. `GET /automations/runs` exposes execution outcomes. Missing token prices return the execution error code `MODEL_PRICING_REQUIRED`, an exhausted budget returns `BUDGET_EXCEEDED`, and an interrupted call may retain `PROVIDER_OUTCOME_UNKNOWN`.

@@ -25,9 +25,27 @@ describe('AutomationView', () => {
     expect(host.textContent).toContain('Last run'); expect(host.textContent).toContain('Blocked by policy')
     expect(host.textContent).not.toContain('private-action-data')
   })
+  it.each([
+    ['owner', 'Someone mentions you on Telegram'],
+    ['bot', 'Someone mentions your Telegram bot'],
+    [undefined, 'Someone mentions you or your Telegram bot'],
+  ])('shows the registered Telegram mention target %s', async (mention_target, label) => {
+    client.automations.mockResolvedValue([{ ...rule, trigger_kind: 'telegram.mention', conditions: { mention_target } }])
+    await mount(<AutomationView apiStatus="ready" />)
+    expect(host.textContent).toContain(label)
+  })
   it('shows honest empty states', async () => {
     await mount(<AutomationView apiStatus="ready" />)
     expect(host.textContent).toContain('Let Aelys handle the routine'); expect(host.textContent).toContain('Start from a template'); expect(host.textContent).not.toContain('Recent runs')
+  })
+  it('identifies the chat and owner-local time of personal agent rules', async () => {
+    client.automations.mockResolvedValue([
+      { ...rule, trigger_kind: 'telegram.mention', conditions: { chat_id: -100123 } },
+      { ...rule, id: 'r2', trigger_kind: 'schedule.daily', conditions: { time: '09:00', timezone: 'Asia/Almaty' } },
+    ])
+    await mount(<AutomationView apiStatus="ready" />)
+    expect(host.textContent).toContain('Someone mentions you or your Telegram bot · chat -100123')
+    expect(host.textContent).toContain('Every day · 09:00 Asia/Almaty')
   })
   it('labels every real run status', async () => {
     client.automations.mockResolvedValue([rule])
@@ -70,6 +88,23 @@ describe('AutomationView', () => {
     await press('Use')
     expect(client.draftAutomation).toHaveBeenCalledWith({ rule: expect.objectContaining({ name: 'Celebrate finished tasks', trigger_kind: 'task.completed' }) }, expect.objectContaining({ queueOnOffline: false }))
     expect(client.createAutomation).not.toHaveBeenCalled(); expect(host.textContent).toContain('Review before saving')
+  })
+  it.each([
+    ['Plan a new task', 'task.created'],
+    ['Reflect on a finished task', 'task.completed'],
+    ['Explore a new note', 'note.created'],
+  ])('offers the personal agent template %s for review', async (name, trigger) => {
+    client.draftAutomation.mockResolvedValue({ ...draft, source: 'structured' })
+    await mount(<AutomationView apiStatus="ready" />)
+    const card = [...host.querySelectorAll('.au-template')].find(element => element.textContent?.includes(name))!
+    expect(card.textContent).toContain('Share the title')
+    await act(async () => card.querySelector('button')!.click())
+    expect(client.draftAutomation).toHaveBeenCalledWith({ rule: expect.objectContaining({
+      trigger_kind: trigger, policy_ref: 'personal_agent',
+      actions: [{ kind: 'run_personal_agent', args: { instruction: expect.any(String), include_title: true } }],
+      rate_limit: { max_executions: 10, window_seconds: 86400 },
+    }) }, { queueOnOffline: false })
+    expect(client.createAutomation).not.toHaveBeenCalled()
   })
   it('toggles a rule only through the API and refreshes', async () => {
     client.automations.mockResolvedValue([rule]); client.updateAutomation.mockResolvedValue({})

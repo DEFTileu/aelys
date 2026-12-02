@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from app.companion.models import CompanionState
 from app.companion.ota_models import CompanionCoredump, CompanionFirmware
 from app.core.models import Device, User
-from test_clean_migrations import run_alembic
+from test_clean_migrations import migration_head, run_alembic
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgresql"])
@@ -47,7 +47,7 @@ def test_ota_upgrade_preserves_companion_state(backend: str, tmp_path: Path) -> 
         run_alembic(url, "upgrade", "head")
         run_alembic(url, "check")
         with engine.begin() as connection:
-            assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "0066_companion_firmware"
+            assert connection.scalars(sa.text("SELECT version_num FROM alembic_version")).all() == [migration_head()]
             state = connection.execute(sa.select(CompanionState.__table__)).mappings().one()
             assert state["wifi_json"] == {"saved": ["fixture-network"]}
             assert state["settings_json"] == {"brightness": 65}

@@ -73,10 +73,34 @@ async def rows(calendar_sync_setup):
         return list((await db.execute(select(CalendarEvent).order_by(CalendarEvent.external_id))).scalars())
 
 
+@pytest.mark.parametrize("lines, busy", [
+    (["RDATE:20261203T140000Z"], True),
+    (["RDATE;TZID=Europe/Berlin:20261203T150000"], True),
+    (["RDATE:20261203T140000Z", "EXDATE;TZID=America/New_York:20261203T090000"], False),
+])
+async def test_availability_respects_imported_dates_in_their_own_timezone(calendar_sync_setup, lines, busy):
+    from app.ai.calendar_tools import register_free_time
+    from app.ai.models import PermissionContext, ToolCall
+    from app.ai.policy import ServerPolicyEngine
+    from app.ai.tools import ToolRegistry
+
+    calendar_sync_setup.pages[0]["items"] = [remote(recurrence=lines)]
+    assert (await sync.sync_google_calendar("connection", at=AT))["imported"] == 1
+    async with calendar_sync_setup.sessions() as db:
+        tools = ToolRegistry(ServerPolicyEngine())
+        register_free_time(tools, db, "owner")
+        window = {"starts_at": "2026-12-03T14:00:00+00:00", "ends_at": "2026-12-03T15:00:00+00:00"}
+        result = await tools.invoke(ToolCall("find_free_time", {**window, "duration_minutes": 60}),
+                                    PermissionContext("owner", frozenset({"calendar.read"})))
+        assert result["intervals"] == ([] if busy else [window])
+
+
 async def test_full_then_incremental_repeat_is_idempotent_encrypted_and_shared_sync(calendar_sync_setup):
+    calendar_sync_setup.pages[0]['items'][0]['transparency'] = 'transparent'
     assert await sync.sync_google_calendar('connection', owner_id='owner', at=AT) == {'imported': 1, 'deleted': 0, 'full_sync': True}
     initial = (await rows(calendar_sync_setup))[0]
-    calendar_sync_setup.pages.extend([{'items': [remote()], 'nextSyncToken': 'cursor-2'}])
+    assert initial.external_metadata['transparency'] == 'transparent'
+    calendar_sync_setup.pages.extend([{'items': [remote(transparency='transparent')], 'nextSyncToken': 'cursor-2'}])
     assert await sync.sync_google_calendar('connection', at=AT + timedelta(minutes=1)) == {'imported': 0, 'deleted': 0, 'full_sync': False}
     assert len(await rows(calendar_sync_setup)) == 1 and (await rows(calendar_sync_setup))[0].version == initial.version == 1
     method, url, kwargs = calendar_sync_setup.calls[-1]

@@ -145,7 +145,7 @@ class EventIn(BaseModel):
         try:
             ZoneInfo(self.timezone)
             if self.rrule and not getattr(self, "external_source", None):
-                parse_rule(self.rrule, self.starts_at, self.timezone)
+                parse_rule(self.rrule, self.starts_at, self.timezone, all_day=self.all_day)
         except (ValueError, KeyError, OverflowError, ZoneInfoNotFoundError) as exc:
             raise ValueError(f"Invalid calendar timezone or RRULE: {exc}") from exc
         if self.ends_at <= self.starts_at:

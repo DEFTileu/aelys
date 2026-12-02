@@ -7,9 +7,10 @@ from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
 
+from app.automation import schedules
 from app.core import db as database
 from app.core.models import AutomationOutbox, now
-from sqlalchemy import delete, event, inspect, select, update
+from sqlalchemy import delete, event, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -61,8 +62,13 @@ async def deliver_pending() -> None:
     from app.automation.api import dispatch_event
 
     instant = now()
+    deliverable = or_(
+        AutomationOutbox.kind.in_(schedules.KINDS),
+        AutomationOutbox.created_at > instant - timedelta(hours=24),
+    )
     async with database.SessionLocal() as db:
         expired = (await db.scalars(select(AutomationOutbox).where(
+            AutomationOutbox.kind.not_in(schedules.KINDS),
             AutomationOutbox.created_at <= instant - timedelta(hours=24),
             AutomationOutbox.available_at < instant + timedelta(days=2),
         ).order_by(AutomationOutbox.created_at, AutomationOutbox.id).limit(100))).all()
@@ -76,14 +82,14 @@ async def deliver_pending() -> None:
     async with database.SessionLocal() as db:
         rows = (await db.execute(select(AutomationOutbox.id, AutomationOutbox.attempts).where(
             AutomationOutbox.available_at <= instant,
-            AutomationOutbox.created_at > instant - timedelta(hours=24),
+            deliverable,
         ).order_by(AutomationOutbox.created_at, AutomationOutbox.id).limit(100))).all()
     for event_row_id, attempts in rows:
         async with database.SessionLocal() as db:
             claim = await db.execute(update(AutomationOutbox).where(
                 AutomationOutbox.id == event_row_id, AutomationOutbox.attempts == attempts,
                 AutomationOutbox.available_at <= instant,
-                AutomationOutbox.created_at > instant - timedelta(hours=24),
+                deliverable,
             ).values(attempts=attempts + 1, available_at=instant + _delay(attempts + 1)).returning(
                 AutomationOutbox.owner_id, AutomationOutbox.kind, AutomationOutbox.event_id, AutomationOutbox.payload,
             ))
@@ -109,10 +115,17 @@ async def deliver_pending() -> None:
             _running_automation.reset(token)
 
 
+async def automation_tick() -> None:
+    async with database.SessionLocal() as db:
+        await schedules.enqueue_due(db, now())
+        await db.commit()
+    await deliver_pending()
+
+
 async def automation_loop() -> None:
     while True:
         try:
-            await deliver_pending()
+            await automation_tick()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - retry after database errors

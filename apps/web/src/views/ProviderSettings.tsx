@@ -27,6 +27,8 @@ export function ProviderSettings() {
   const [toolCalling, setToolCalling] = useState(false)
   const [images, setImages] = useState(false)
   const [documents, setDocuments] = useState(false)
+  const [inputPrice, setInputPrice] = useState('')
+  const [outputPrice, setOutputPrice] = useState('')
   const [monthlyBudget, setMonthlyBudget] = useState('100')
   const [transcriptionCost, setTranscriptionCost] = useState('0.10')
   const [voiceCost, setVoiceCost] = useState('0.05')
@@ -53,7 +55,23 @@ export function ProviderSettings() {
     const existingModels = configuredModels(current)
     const previous = existingModels.find(item => item.name === String(current?.model_policy?.default_model ?? model.trim()))
     const capabilities = [...(Array.isArray(previous?.capabilities) ? previous.capabilities.filter(value => typeof value === 'string' && !['streaming', 'tool_calling', 'images', 'documents'].includes(value)) : []), 'streaming', ...(toolCalling ? ['tool_calling'] : []), ...(images ? ['images'] : []), ...(documents ? ['documents'] : [])]
-    const modelPolicy = { ...current?.model_policy, ...(kind === 'transcription' ? { monthly_budget: monthlyBudget, transcription_request_cost: transcriptionCost } : {}), ...(kind === 'elevenlabs' ? { monthly_budget: monthlyBudget, voice_request_cost: voiceCost, tts_model: model.trim() } : {}), default_model: model.trim(), models: kind === 'transcription' || kind === 'elevenlabs' ? [] : [...existingModels.filter(item => item !== previous && item.name !== model.trim()), { ...previous, name: model.trim(), capabilities, context_tokens: previous?.context_tokens ?? 100000 }] }
+    const chatProvider = kind === 'claude' || kind === 'openrouter'
+    const prices = [inputPrice.trim(), outputPrice.trim()]
+    if (chatProvider && prices.some(Boolean) && !prices.every(price => /^\d+(?:\.\d+)?$/.test(price))) {
+      setNotice('Enter both token prices as non-negative decimal amounts.')
+      return undefined
+    }
+    const priorModel = { ...previous }
+    delete priorModel.input_cost_per_1k
+    delete priorModel.output_cost_per_1k
+    const rates: JsonObject = chatProvider && prices.every(Boolean) ? { input_cost_per_1k: prices[0], output_cost_per_1k: prices[1] } : {}
+    const modelPolicy = {
+      ...current?.model_policy, default_model: model.trim(), monthly_budget: monthlyBudget,
+      ...(kind === 'transcription' ? { transcription_request_cost: transcriptionCost } : {}),
+      ...(kind === 'elevenlabs' ? { voice_request_cost: voiceCost, tts_model: model.trim() } : {}),
+      models: chatProvider ? [...existingModels.filter(item => item !== previous && item.name !== model.trim()),
+        { ...priorModel, ...rates, name: model.trim(), capabilities, context_tokens: previous?.context_tokens ?? 100000 }] : [],
+    }
     const provider = editing ? { id: editing } : await client.createAIProvider({ kind, enabled: false, model_policy: modelPolicy }, { queueOnOffline: false })
     // Retain the new id if storing its key fails, so retry edits the same provider.
     setEditing(provider.id)
@@ -96,7 +114,10 @@ export function ProviderSettings() {
     setVoiceCost(String(provider?.model_policy?.voice_request_cost ?? '0.05'))
     if (!provider && kind === 'elevenlabs') setModel('eleven_flash_v2_5')
     const modelId = String(provider?.kind === 'elevenlabs' ? provider.model_policy?.tts_model ?? provider.model_policy?.default_model ?? '' : provider?.model_policy?.default_model ?? '')
-    const capabilities = configuredModels(provider).find(item => item.name === modelId)?.capabilities
+    const spec = configuredModels(provider).find(item => item.name === modelId)
+    const capabilities = spec?.capabilities
+    setInputPrice(String(spec?.input_cost_per_1k ?? ''))
+    setOutputPrice(String(spec?.output_cost_per_1k ?? ''))
     setToolCalling(Array.isArray(capabilities) && capabilities.includes('tool_calling'))
     setImages(Array.isArray(capabilities) && capabilities.includes('images')); setDocuments(Array.isArray(capabilities) && capabilities.includes('documents'))
     setModel(modelId); setApiKey(''); setShowKey(false); setProblem(null); setNotice(''); setFormOpen(true)
@@ -137,6 +158,10 @@ export function ProviderSettings() {
             <Checkbox label="Tool calling" checked={toolCalling} disabled={busy} onChange={setToolCalling} />
             <Checkbox label="Images" checked={images} disabled={busy} onChange={setImages} />
             <Checkbox label="PDF documents" checked={documents} disabled={busy} onChange={setDocuments} />
+            <label className="st-field-label">Monthly AI budget (USD)<input className="st-input" type="number" min="0" step="0.01" value={monthlyBudget} onChange={event => setMonthlyBudget(event.target.value)} /></label>
+            <div className="st-hint">Automated agent runs use these model prices to reserve budget before each request.</div>
+            <label className="st-field-label">Input price per 1,000 tokens (USD)<input className="st-input" inputMode="decimal" value={inputPrice} onChange={event => setInputPrice(event.target.value)} /></label>
+            <label className="st-field-label">Output price per 1,000 tokens (USD)<input className="st-input" inputMode="decimal" value={outputPrice} onChange={event => setOutputPrice(event.target.value)} /></label>
           </div> : <div className="st-form st-form--flush"><div className="st-hint">{kind === 'elevenlabs' ? "ElevenLabs key for the desk board's voice: speech recognition and speech." : 'A separate key for voice transcription through the OpenAI audio API. It is not used for chat replies.'}</div>
             <label className="st-field-label">Monthly {kind === 'elevenlabs' ? 'voice' : 'transcription'} budget (USD)<input className="st-input" type="number" min="0" step="0.01" value={monthlyBudget} onChange={event => setMonthlyBudget(event.target.value)} /></label>
             <label className="st-field-label">Estimate per {kind === 'elevenlabs' ? 'voice request' : 'transcription'} (USD)<input className="st-input" type="number" min="0.01" step="0.01" value={kind === 'elevenlabs' ? voiceCost : transcriptionCost} onChange={event => kind === 'elevenlabs' ? setVoiceCost(event.target.value) : setTranscriptionCost(event.target.value)} /></label>

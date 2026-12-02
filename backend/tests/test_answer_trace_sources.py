@@ -180,8 +180,9 @@ async def test_search_result_event_projects_titles_without_provider_excerpts(kin
     assert payload["result"] == {"status": "ok", "sources": expected}
     assert payload["query"] == "today"
     # The execution service has already fenced the untrusted tool data for the adapter.
-    assert messages_seen[-1][-1].content.startswith("<untrusted_data source='external'>\n")
-    tool_content = messages_seen[-1][-1].content.split("\n", 1)[1].rsplit("\n", 1)[0]
+    opening, tool_content, closing = messages_seen[-1][-1].content.split("\n")
+    assert opening == "<untrusted_data source='tool'>"
+    assert closing == "</untrusted_data>"
     assert json.loads(tool_content) == {
         "text": "Legacy summary" if kind == "legacy" else "Summary [ссылка скрыта]",
         "sources": ["https://example.org/old"] if kind == "legacy" else

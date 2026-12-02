@@ -394,3 +394,40 @@ async def test_postgres_constraint_failure_records_failed_and_continues(ai_test_
         results = (await db.execute(select(AutomationExecution.run_status, AutomationExecution.error_code)
                     .order_by(AutomationExecution.rule_id))).all()
         assert results == [("completed", None), ("failed", "ACTION_FAILED"), ("completed", None)]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_schedule_ticks_share_one_receipt(ai_test_engine, monkeypatch):
+    import asyncio
+
+    from app.automation import hooks
+    from app.core import db as database
+    from app.core.models import (
+        AutomationOutbox,
+        AutomationRule,
+        Notification,
+        User,
+        now,
+    )
+    from sqlalchemy import func, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(ai_test_engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    owner = str(uuid4())
+    due = now()
+    async with factory() as db:
+        db.add(User(id=owner))
+        await db.flush()
+        rule = AutomationRule(owner_id=owner, name="One-shot", trigger_kind="schedule.once",
+                              conditions_json={"at": due.isoformat()},
+                              actions_json=[{"kind": "create_notification", "args": {"title": "Due"}}],
+                              policy_ref="safe")
+        db.add(rule)
+        await db.commit()
+    await asyncio.gather(hooks.automation_tick(), hooks.automation_tick())
+    await hooks.automation_tick()
+    async with factory() as db:
+        assert (await db.scalars(select(AutomationExecution.event_id))).all() == [f"{rule.id}:{due.isoformat()}"]
+        assert await db.scalar(select(func.count()).select_from(Notification)) == 1
+        assert await db.scalar(select(func.count()).select_from(AutomationOutbox)) == 0

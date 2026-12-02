@@ -42,7 +42,8 @@ async def deliver_due_reminders(db: AsyncSession, owner_id: str) -> int:
     for reminder, event in pairs:
         occurrence = utc(reminder.occurrence_at or event.starts_at)
         offset = reminder.offset_seconds if reminder.offset_seconds is not None else int((utc(event.starts_at)-utc(reminder.notify_at)).total_seconds())
-        upcoming = None if event.deleted_at else next_occurrence(event.starts_at, event.timezone, event.rrule, occurrence)
+        upcoming = None if event.deleted_at else next_occurrence(event.starts_at, event.timezone, event.rrule,
+                                                                 occurrence, all_day=event.all_day)
         values = {"reminder_status": "cancelled" if event.deleted_at else "pending" if upcoming else "delivered", "version": reminder.version + 1, "offset_seconds": offset, "occurrence_at": upcoming or occurrence}
         if upcoming:
             values["notify_at"] = upcoming - timedelta(seconds=offset)

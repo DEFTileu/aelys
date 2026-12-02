@@ -42,11 +42,6 @@ def entity_text(text, entity):
 async def test_answer_trace_link_is_delivered_whole_with_previews_disabled(setup, monkeypatch, answer, visible):
     _, sessions, fake, integration_id = await bound(setup)
     await provider(sessions, integration_id)
-    async with sessions() as db:
-        integration = await db.get(TelegramIntegration, integration_id)
-        integration.bot_username = 'trace_delivery_test_bot'
-        await db.commit()
-
     model = Service()
     model.requests = []
     model.response = SimpleNamespace(text=answer, tool_calls=())
@@ -73,7 +68,7 @@ async def test_answer_trace_link_is_delivered_whole_with_previews_disabled(setup
 
     async with sessions() as db:
         run = (await db.scalars(select(AIRun))).one()
-    link = f'https://t.me/trace_delivery_test_bot?startapp=run__{run.id}'
+    link = f'https://t.me/aelys_test_bot?startapp=run__{run.id}'
     [(first_method, initial), (last_method, final)] = sent
     assert (first_method, last_method) == ('sendMessage', 'editMessageText')
     assert final['message_id'] == 1 and initial['chat_id'] == final['chat_id']
@@ -196,7 +191,9 @@ async def test_sent_trace_resolves_memory_inherited_from_the_exact_saved_reply(s
             AIRunEvent.run_id == run.id, AIRunEvent.event_type == 'ai.run.completed',
         ))).one()
     assert all(ref['kind'] != 'owner_memory_fact' for ref in prompt.source_refs_json)
-    assert reply.source_refs_json == [{'kind': 'owner_memory_fact', 'id': fact_id, 'version': version}]
+    assert reply.source_refs_json == [
+        {'kind': 'owner_memory_fact', 'id': fact_id, 'version': version}, {'kind': 'history_boundary'},
+    ]
     assert len(fake.sent) == 1
     [(_, _, delivered, options)] = edits
     assert delivered == f'{reply.content}\n\nКак я ответил'
@@ -228,7 +225,7 @@ async def test_started_and_completed_count_only_prior_messages_used_by_model(
         owner_id = item.owner_id
         fact = await remember(db, owner_id, 'Предпочитаю капучино')
         fact_id, fact_version = fact.id, fact.version
-        conversation = AIConversation(owner_id=owner_id, title='Telegram assistant')
+        conversation = AIConversation(owner_id=owner_id, title='Telegram assistant', tool_scope_json={'scopes': ['tasks.read']})
         db.add(conversation)
         await db.flush()
         item.personal_conversation_id = conversation.id
@@ -289,7 +286,10 @@ async def test_started_and_completed_count_only_prior_messages_used_by_model(
         events = {event.event_type: event.payload for event in (await db.scalars(select(AIRunEvent))).all()}
         if revoke_at == 'never':
             reply = (await db.scalars(select(AIMessage).where(AIMessage.content == 'Ответ'))).one()
-            assert reply.source_refs_json == [{'kind': 'owner_memory_fact', 'id': fact_id, 'version': fact_version}]
+            assert reply.source_refs_json == [
+                {'kind': 'owner_memory_fact', 'id': fact_id, 'version': fact_version},
+                {'kind': 'source_scopes', 'scopes': ['tasks.read']}, {'kind': 'isolated_input'},
+            ]
     assert events['ai.run.started']['history_message_count'] == first_count
     completed = events['ai.run.completed']
     if first_count != final_count:

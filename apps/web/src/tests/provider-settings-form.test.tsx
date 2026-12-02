@@ -71,8 +71,8 @@ it('saves a separate transcription provider and clears its key', async () => {
 })
 
 
-it('preserves existing routing capabilities while enabling photos and tools', async () => {
-  client.aiProviders.mockResolvedValue([{ id: 'existing', kind: 'claude', enabled: true, has_secret: true, model_policy: { default_model: 'model', models: [{ name: 'model', capabilities: ['streaming', 'reasoning'], context_tokens: 32000 }, { name: 'other', capabilities: ['streaming'], context_tokens: 8000 }] } }]); client.updateAIProvider.mockResolvedValue(undefined)
+it('preserves model prices and routing capabilities while enabling photos and tools', async () => {
+  client.aiProviders.mockResolvedValue([{ id: 'existing', kind: 'claude', enabled: true, has_secret: true, model_policy: { default_model: 'model', models: [{ name: 'model', capabilities: ['streaming', 'reasoning'], context_tokens: 32000, input_cost_per_1k: '0', output_cost_per_1k: '0.00125' }, { name: 'other', capabilities: ['streaming'], context_tokens: 8000 }] } }]); client.updateAIProvider.mockResolvedValue(undefined)
   const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
   await act(async () => root.render(<ProviderSettings />))
   await act(async () => Array.from(host.querySelectorAll('button')).find(button => button.textContent === 'Edit')!.click())
@@ -81,7 +81,7 @@ it('preserves existing routing capabilities while enabling photos and tools', as
     await act(async () => field.click())
   }
   await act(async () => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
-  expect(client.updateAIProvider).toHaveBeenCalledWith('existing', expect.objectContaining({ model_policy: expect.objectContaining({ models: expect.arrayContaining([expect.objectContaining({ name: 'model', capabilities: ['reasoning', 'streaming', 'tool_calling', 'images', 'documents'], context_tokens: 32000 }), expect.objectContaining({ name: 'other' })]) }) }))
+  expect(client.updateAIProvider).toHaveBeenCalledWith('existing', expect.objectContaining({ model_policy: expect.objectContaining({ models: expect.arrayContaining([expect.objectContaining({ name: 'model', capabilities: ['reasoning', 'streaming', 'tool_calling', 'images', 'documents'], context_tokens: 32000, input_cost_per_1k: '0', output_cost_per_1k: '0.00125' }), expect.objectContaining({ name: 'other' })]) }) }))
   act(() => root.unmount())
 })
 })

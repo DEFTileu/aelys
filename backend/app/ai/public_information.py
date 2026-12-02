@@ -6,11 +6,11 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from typing import Any
-from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
 import httpx
 from app.companion.weather import FORECAST_URL
+from defusedxml import ElementTree
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .tools import ToolDescriptor, ToolRegistry
@@ -109,7 +109,7 @@ async def _exchange(query: RateQuery, client: httpx.AsyncClient | None, clock: C
     payload = await _request(_RATES_URL, {"fdate": formatted_date}, client)
     if b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper() or b"\x00" in payload:
         raise ValueError("Invalid currency feed")
-    feed = ElementTree.fromstring(payload)
+    feed = ElementTree.fromstring(payload, forbid_dtd=True)
     if feed.tag != "rates" or feed.findtext("date") != formatted_date:
         return {"error": "RATE_DATE_UNAVAILABLE", "effective_date": as_of.isoformat()}
     rates = {"KZT": Decimal(1)}

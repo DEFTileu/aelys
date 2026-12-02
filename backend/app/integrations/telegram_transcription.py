@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .telegram_models import TelegramIntegration, TelegramPersonalJob
-from .telegram_personal import authorize
+from .telegram_personal import authorize, new_owner_conversation
 
 
 class TranscriptionError(Exception):
@@ -68,12 +68,12 @@ async def transcribe_audio(db: AsyncSession, item: TelegramIntegration, data: by
     request.read()  # in-memory multipart -> async-compatible ByteStream; no spool/file
     authorize(item, 'ai.personal.write')
     job = await db.get(TelegramPersonalJob, request_id) if request_id else None
-    if job and (job.owner_id != item.owner_id or job.integration_id != item.id or job.state != 'running'):
+    if request_id and (not job or not job.bound_to(item) or job.state != 'running'):
         raise TranscriptionError('TRANSCRIPTION_UNAVAILABLE')
     conversation_id = job.conversation_id if job else item.personal_conversation_id
     conversation = await db.get(AIConversation, conversation_id) if conversation_id else None
     if not conversation or conversation.owner_id != item.owner_id or conversation.deleted_at:
-        conversation = AIConversation(owner_id=item.owner_id, title='Telegram assistant')
+        conversation = new_owner_conversation(item.owner_id)
         db.add(conversation); await db.flush()
         item.personal_conversation_id = conversation.id
     key = f'telegram-transcription:{request_id or uuid4()}'
@@ -90,6 +90,12 @@ async def transcribe_audio(db: AsyncSession, item: TelegramIntegration, data: by
     await db.commit()  # provider wait cannot retain a DB writer
     transport = transcription_transport()
     try:
+        if job:
+            await db.refresh(item)
+            await db.refresh(job)
+            if not job.bound_to(item) or job.state != 'running':
+                raise TranscriptionError('TRANSCRIPTION_UNAVAILABLE')
+            await db.commit()
         async with asyncio.timeout(75):
             response = await transport.handle_async_request(request)
             try:

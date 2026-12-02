@@ -204,3 +204,41 @@ async def test_monthly_budget_includes_failed_and_running_checkpoints(ai_test_en
                 completed_at=when if status!='running' else None,created_at=when,updated_at=when))
         await db.commit()
         assert await _remaining_monthly_budget(db,'budget-owner',provider)==Decimal('0.1')
+
+
+async def test_paged_history_keeps_source_grants_out_of_model_and_trace():
+    from app.ai.execution import AIExecutionService
+    from app.ai.models import ModelSpec, ProviderKind, ProviderResponse
+    from app.ai.turn import run_tool_turn
+
+    registry = ToolRegistry(ServerPolicyEngine())
+
+    async def page(_args):
+        return {"messages": [{"content": "Earlier reply"}], "source_scopes": ("notes.read",),
+                "memory_refs": (("fact", 2),)}
+
+    registry.register(ToolDescriptor("read_chat_history", "Read a page", "chat.history.read", dict, page))
+    requests = []
+    events = []
+
+    class Adapter:
+        async def complete(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                return ProviderResponse("", tool_calls=({"id": "page", "name": "read_chat_history"},))
+            return ProviderResponse("Earlier reply")
+
+    async def event(kind, payload):
+        events.append((kind, payload))
+
+    model = ModelSpec(ProviderKind.CLAUDE, "test", frozenset(), 4096, Decimal(0), Decimal(0))
+    service = AIExecutionService([model], {ProviderKind.CLAUDE: Adapter()})
+    result = await run_tool_turn(service, uuid4(), RoutingRequest(TaskKind.TOOL_ACTION),
+        (ChatMessage("user", "Read an earlier reply"),), registry,
+        PermissionContext(actor="owner", scopes=frozenset({"chat.history.read"})),
+        parse_call=lambda raw: ToolCall(raw["name"], {}, raw["id"]), on_event=event)
+    assert result.source_scopes == {"chat_history.read", "notes.read"}
+    assert result.memory_refs == (("fact", 2),)
+    assert "Earlier reply" in requests[1].messages[-1].content
+    assert all(key not in requests[1].messages[-1].content for key in ("memory_refs", "source_scopes", "notes.read"))
+    assert [payload["result"] for kind, payload in events if kind == "ai.tool.result"] == [{"status": "ok", "count": 1}]

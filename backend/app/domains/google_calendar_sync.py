@@ -117,6 +117,8 @@ def _parse_event(raw: Any, timezone_name: str) -> _Event:
         raise ValueError('Invalid event identifier')
     cancelled = raw.get('status') == 'cancelled'
     metadata: dict[str, Any] = {}
+    if raw.get('transparency') == 'transparent':
+        metadata['transparency'] = 'transparent'
     parent = raw.get('recurringEventId')
     if parent is not None:
         if not isinstance(parent, str) or not 1 <= len(parent) <= 1024:
@@ -142,7 +144,7 @@ def _parse_event(raw: Any, timezone_name: str) -> _Event:
         recurrence = raw.get('recurrence', [])
         if not isinstance(recurrence, list) or any(not isinstance(line, str) for line in recurrence):
             raise ValueError('Invalid recurrence')
-        validate_google_recurrence(recurrence, start, zone_name)
+        validate_google_recurrence(recurrence, start, zone_name, all_day=all_day)
         if recurrence:
             metadata['recurrence'] = recurrence
         first_rule = next((line.removeprefix('RRULE:') for line in recurrence if line.startswith('RRULE:')), None)

@@ -7,10 +7,17 @@ from zoneinfo import ZoneInfo
 from app.core.models import CalendarEvent
 from dateutil.rrule import rrule, rruleset, rrulestr  # type: ignore[import-untyped]
 
-from .recurrence import MAX_ITERATIONS, MAX_OCCURRENCES, occurrences, utc
+from .recurrence import (
+    MAX_ITERATIONS,
+    MAX_OCCURRENCES,
+    day_wall_time,
+    occurrence_instant,
+    occurrences,
+    utc,
+)
 
 
-def _valid_rule_starts(line: str, start: datetime, zone: ZoneInfo) -> Iterator[datetime]:
+def _valid_rule_starts(line: str, start: datetime, zone: ZoneInfo, *, all_day: bool) -> Iterator[datetime]:
     fields = dict(part.split('=', 1) for part in line.split(':', 1)[1].split(';'))
     count = int(fields['COUNT']) if 'COUNT' in fields else None
     if count is not None and count < 1:
@@ -25,15 +32,16 @@ def _valid_rule_starts(line: str, start: datetime, zone: ZoneInfo) -> Iterator[d
     for index, value in enumerate(islice(values, MAX_ITERATIONS + 1)):
         if index >= MAX_ITERATIONS:
             raise ValueError('Recurrence scan limit exceeded')
-        if utc(value).astimezone(zone).replace(tzinfo=None) != value.replace(tzinfo=None):
+        instant = occurrence_instant(value, zone, all_day=all_day)
+        if instant is None:
             continue
         valid += 1
         if count is not None and valid > count:
             return
-        yield value
+        yield instant
 
 
-def _recurrence_dates(line: str, zone: ZoneInfo) -> list[datetime]:
+def _recurrence_dates(line: str, zone: ZoneInfo, *, all_day: bool) -> list[datetime]:
     header, values = line.split(':', 1)
     parameters = dict(part.split('=', 1) for part in header.split(';')[1:])
     if set(parameters) - {'TZID', 'VALUE'} or parameters.get('VALUE', 'DATE-TIME') not in {'DATE', 'DATE-TIME'}:
@@ -42,15 +50,21 @@ def _recurrence_dates(line: str, zone: ZoneInfo) -> list[datetime]:
     result = []
     for value in values.split(','):
         parsed = datetime.fromisoformat(value)
-        result.append(parsed.replace(tzinfo=date_zone) if parsed.tzinfo is None else parsed)
+        if parsed.tzinfo is not None:
+            result.append(utc(parsed))
+            continue
+        instant = occurrence_instant(parsed.replace(tzinfo=date_zone), date_zone,
+                                     all_day=all_day or parameters.get('VALUE') == 'DATE')
+        if instant is not None:
+            result.append(instant)
     return result
 
 
-def _recurrence_set(lines: list[str], start: datetime, zone: ZoneInfo) -> rruleset:
+def _recurrence_set(lines: list[str], start: datetime, zone: ZoneInfo, *, all_day: bool) -> rruleset:
     if len(lines) > 100 or sum(len(line) for line in lines) > 20_000:
         raise ValueError('Recurrence metadata limit exceeded')
     result = rruleset()
-    result.rdate(start)
+    result.rdate(utc(start))
     for line in lines:
         if not isinstance(line, str) or len(line) > 2000 or '\n' in line or '\r' in line:
             raise ValueError('Invalid recurrence line')
@@ -65,45 +79,46 @@ def _recurrence_set(lines: list[str], start: datetime, zone: ZoneInfo) -> rrules
             parsed = rrulestr(rule_text, dtstart=start, tzids=ZoneInfo)
             if not isinstance(parsed, rrule):
                 raise ValueError('Invalid recurrence rule')
-            (result.rrule if kind == 'RRULE' else result.exrule)(_valid_rule_starts(line, start, zone))
+            (result.rrule if kind == 'RRULE' else result.exrule)(_valid_rule_starts(line, start, zone, all_day=all_day))
         elif kind in {'RDATE', 'EXDATE'}:
-            for value in _recurrence_dates(line, zone):
+            for value in _recurrence_dates(line, zone, all_day=all_day):
                 (result.rdate if kind == 'RDATE' else result.exdate)(value)
         else:
             raise ValueError('Unsupported recurrence line')
     return result
 
 
-def validate_google_recurrence(lines: list[str], start: datetime, timezone_name: str) -> None:
+def validate_google_recurrence(lines: list[str], start: datetime, timezone_name: str, *, all_day: bool = False) -> None:
     """Validate syntax without expanding an unbounded external recurrence."""
     zone = ZoneInfo(timezone_name)
-    _recurrence_set(lines, utc(start).astimezone(zone), zone)
+    local = day_wall_time(start, zone) if all_day else utc(start).astimezone(zone)
+    _recurrence_set(lines, local, zone, all_day=all_day)
 
 
 def _google_occurrences(event: CalendarEvent, lower: datetime, upper: datetime) -> Iterator[tuple[datetime, datetime]]:
     zone = ZoneInfo(event.timezone)
     start, end = utc(event.starts_at), utc(event.ends_at)
-    local_start = start.astimezone(zone)
+    local_start = day_wall_time(start, zone) if event.all_day else start.astimezone(zone)
     lines = event.external_metadata.get('recurrence', [])
     if not isinstance(lines, list):
         raise TypeError('Invalid recurrence metadata')
     if not lines and event.rrule:
         lines = ['RRULE:' + event.rrule.removeprefix('RRULE:')]
-    values = _recurrence_set(lines, local_start, zone)
+    values = _recurrence_set(lines, local_start, zone, all_day=event.all_day)
     duration = end - start
     days = (end.astimezone(zone).date() - local_start.date()).days
     if duration <= timedelta(0) or (event.all_day and days < 1):
         raise ValueError('Invalid event duration')
-    for index, value in enumerate(islice(values, MAX_ITERATIONS + 1)):
+    for index, instant in enumerate(islice(values, MAX_ITERATIONS + 1)):
         if index >= MAX_ITERATIONS:
             raise ValueError('Recurrence scan limit exceeded')
-        instant = utc(value)
         if instant >= upper:
             break
-        if instant.astimezone(zone).replace(tzinfo=None) != value.replace(tzinfo=None):
-            continue
-        finish = (datetime.combine(value.astimezone(zone).date() + timedelta(days=days), time.min, zone)
-                  .astimezone(instant.tzinfo)) if event.all_day else instant + duration
+        if event.all_day:
+            end_date = instant.astimezone(zone).date() + timedelta(days=days)
+            finish = utc(datetime.combine(end_date, time.min, zone))
+        else:
+            finish = instant + duration
         if finish > lower:
             yield instant, finish
 
@@ -145,7 +160,8 @@ def project_google_calendar_events(events: list[CalendarEvent], lower: datetime,
         elif external:
             intervals = _google_occurrences(event, lower, upper)
         else:
-            intervals = occurrences(event.starts_at, event.ends_at, event.timezone, event.rrule, lower, upper)
+            intervals = occurrences(event.starts_at, event.ends_at, event.timezone, event.rrule, lower, upper,
+                                    all_day=event.all_day)
         suppressed = excluded.get((event.owner_id, event.external_source, event.external_id), set())
         for start, end in intervals:
             if start < upper and end > lower and start not in suppressed:

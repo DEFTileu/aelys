@@ -47,9 +47,11 @@ async def lifespan(app: FastAPI):
     from .integrations.telegram_service import connector_loop
     with suppress(Exception):  # a missing schema must not stop startup; the console token is a convenience
         await announce_first_run_token()
+    from .domains.owner_alarms import alarm_loop
     from .english.reminders import reminder_loop
     install_change_listeners()
     worker = asyncio.create_task(connector_loop(), name="telegram-business")
+    alarms = asyncio.create_task(alarm_loop(), name="owner-alarms")
     reminders = asyncio.create_task(reminder_loop(), name="english-reminders")
     from .companion.weather import refresh_loop
     weather = asyncio.create_task(refresh_loop(), name="companion-weather")
@@ -59,7 +61,7 @@ async def lifespan(app: FastAPI):
     finally:
         await hub.wait_idle(timeout=5)  # board pushes in flight must not outlive the loop
         await wait_for_automations()
-        for task in (worker, reminders, weather, automations):
+        for task in (worker, alarms, reminders, weather, automations):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task

@@ -90,7 +90,7 @@ describe('chat list', () => {
 describe('What Aelys can see', () => {
   it('offers only real sources with switches and saves a toggle as scopes', async () => {
     await click(find('Plan for today', '.actual-ai__conversation-main'))
-    expect(switches()).toEqual({ Tasks: 'true', Calendar: 'true', Notes: 'false', 'Knowledge base': 'false', 'Web search': 'false' })
+    expect(switches()).toEqual({ Tasks: 'true', Calendar: 'true', Notes: 'false', 'Knowledge base': 'false', 'Chat history': 'false', 'Web search': 'false' })
     expect(find('2 sources')).toBeTruthy()
     client.updateAIConversation.mockResolvedValue({ ...chats[1], tool_scope_json: { scopes: ['tasks.read', 'calendar.read', 'notes.read'] } })
     await click(side().querySelector<HTMLElement>('[aria-label="Notes"]')!)
@@ -100,7 +100,7 @@ describe('What Aelys can see', () => {
   it('opens the same list from the composer chip and says No sources when all are off', async () => {
     await click(find('3 sources'))
     const dialog = host.querySelector<HTMLElement>('[role=dialog][aria-label="What Aelys can see"]')!
-    expect(Object.keys(switches(dialog))).toEqual(['Tasks', 'Calendar', 'Notes', 'Knowledge base', 'Web search'])
+    expect(Object.keys(switches(dialog))).toEqual(['Tasks', 'Calendar', 'Notes', 'Knowledge base', 'Chat history', 'Web search'])
     for (const name of ['Tasks', 'Calendar', 'Notes']) await click(dialog.querySelector<HTMLElement>(`[aria-label="${name}"]`)!)
     expect(find('No sources')).toBeTruthy()
   })
@@ -286,7 +286,7 @@ describe('empty state and model switch', () => {
   it('shows the design empty state with suggestion cards that send at once', async () => {
     expect(host.querySelector('.actual-ai__welcome h2')!.textContent).toContain('What can I help with')
     expect(host.querySelector('.actual-ai__welcome')!.textContent).toContain('I can see tasks, calendar and notes')
-    expect(host.querySelectorAll('.actual-ai__suggestions button')).toHaveLength(4)
+    expect(find('Schedule a daily review')).toBeDefined()
     client.aiRunEvents.mockImplementation(async () => sse(['ai.run.completed', { run_id: 'run1' }]))
     await click(find('Review my week'))
     await vi.waitFor(() => expect(client.createAIRun).toHaveBeenCalled())

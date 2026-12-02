@@ -157,6 +157,8 @@ async def test_owner_web_search_shows_query_and_keeps_sources_in_trace(setup, mo
         ]
         saved = (await db.scalars(select(AIMessage).where(AIMessage.role == 'assistant'))).one()
         assert saved.content == 'Fact [requested page](https://example.org/fact)'
+        completed = await db.scalar(select(AIRunEvent).where(AIRunEvent.event_type == 'ai.run.completed'))
+        assert 'history_provenance_version' not in completed.payload
     from test_telegram_answer_trace import headers, signed
     trace = await client.get(f'/api/v1/telegram/answer-trace/{recorded.id}', headers=headers(signed(token=TOKEN, user_id=OWNER)))
     assert trace.status_code == 200
@@ -193,6 +195,8 @@ async def test_durable_poll_does_not_wait_for_long_turn(setup, monkeypatch):
         await dialogue.wait_for_personal_turns()
         async with sessions() as db:
             assert (await db.get(TelegramPersonalJob,jobs[0].id)).state=='done'
+            completed = await db.scalar(select(AIRunEvent).where(AIRunEvent.event_type == 'ai.run.completed'))
+            assert completed.payload['history_provenance_version'] == 1
     finally:
         await dialogue.stop_personal_turns()
 
@@ -517,3 +521,181 @@ async def test_memory_is_available_after_idle_conversation_rotation(setup, monke
     assert messages[-1].content == 'Как дела?'
     async with sessions() as db:
         assert (await db.get(TelegramIntegration, integration_id)).personal_conversation_id != previous_id
+
+
+@pytest.mark.parametrize('sources,expected,absent', [
+    (['calendar.read'], {'find_free_time', 'read_calendar'}, {'read_note'}),
+    ([], set(), {'create_task', 'read_note', 'find_free_time', 'read_calendar', 'search_chat_history', 'web_search'}),
+    (['knowledge.read'], {'search_knowledge'}, {'read_note', 'search_chat_history', 'web_search'}),
+    (['notes.read'], {'read_note', 'create_note'}, {'search_chat_history', 'web_search', 'list_tasks'}),
+])
+async def test_explicit_sources_control_private_turn(setup, monkeypatch, sources, expected, absent):
+    from app.integrations import telegram_personal_dialogue as dialogue
+    client, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    model = Service()
+    model.requests = []
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, 'Привет')]
+    await service.poll_once(integration_id, timeout=0)
+    async with sessions() as db:
+        conversation = (await db.scalars(select(AIConversation))).one()
+        assert 'scopes' in conversation.tool_scope_json
+        chat = conversation.id
+    response = await client.patch(f'/api/v1/ai/conversations/{chat}', json={'scopes': sources})
+    assert response.status_code == 200
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    names = {tool['name'] for tool in model.requests[0][1]['tools']}
+    assert expected <= names
+    assert names.isdisjoint(absent)
+
+
+@pytest.mark.parametrize('change', ['rebind', 'revoke'])
+async def test_rebind_or_revocation_during_completion_blocks_dispatch_and_reply(setup, monkeypatch, change):
+    from app.integrations import telegram_personal_dialogue as dialogue
+    client, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    model = Service()
+    model.requests = []
+    model.started, model.gate = asyncio.Event(), asyncio.Event()
+    model.response = SimpleNamespace(text='private result', tool_calls=(
+        {'id': 'one', 'name': 'create_task', 'input': {'title': 'Unauthorized'}},))
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, 'Создай задачу')]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    try:
+        await asyncio.wait_for(model.started.wait(), 2)
+        async with sessions() as db:
+            item = await db.get(TelegramIntegration, integration_id)
+            if change == 'rebind':
+                item.owner_telegram_id = 123000
+            else:
+                conversation = await db.get(AIConversation, item.personal_conversation_id)
+                conversation.tool_scope_json = {'scopes': []}
+            await db.commit()
+        model.gate.set()
+        await dialogue.wait_for_personal_turns()
+        assert (await client.get('/api/v1/tasks')).json() == []
+        assert all(chat != 123000 and 'private result' not in content for chat, content, _ in fake.sent)
+        async with sessions() as db:
+            job = (await db.scalars(select(TelegramPersonalJob))).one()
+            assert (job.state, job.error_code) == ('failed', 'POLICY_DENIED')
+    finally:
+        model.gate.set()
+        await dialogue.stop_personal_turns()
+
+
+async def test_search_revoked_by_time_query_notice_is_delivered(setup, monkeypatch):
+    from app.integrations import telegram_personal_dialogue as dialogue
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    model = Service()
+    model.requests = []
+    model.response = SimpleNamespace(text='', tool_calls=(
+        {'id': 'search', 'name': 'web_search', 'input': {'query': 'weather'}},))
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    edits = []
+
+    async def revoke_after_notice(self, chat_id, message_id, content, **kwargs):
+        edits.append(content)
+        if 'Поиск в вебе' in content:
+            async with sessions() as db:
+                item = await db.get(TelegramIntegration, integration_id)
+                conversation = await db.get(AIConversation, item.personal_conversation_id)
+                conversation.tool_scope_json = {'scopes': []}
+                await db.commit()
+        return {"message_id": message_id}
+
+    monkeypatch.setattr(fake, 'edit_message_text', revoke_after_notice, raising=False)
+    fake.updates = [ordinary(1, 'Проверь погоду')]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    assert any('weather' in content for content in edits)
+    assert len(model.requests) == 1
+    async with sessions() as db:
+        job = (await db.scalars(select(TelegramPersonalJob))).one()
+        assert (job.state, job.error_code) == ('failed', 'POLICY_DENIED')
+
+
+async def test_rebind_after_progress_message_stops_delivery(setup, monkeypatch):
+    from app.integrations import telegram_personal_dialogue as dialogue
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    model = Service()
+    model.requests = []
+    model.response = SimpleNamespace(text='x' * 5000, tool_calls=())
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    send = fake.send_message
+
+    async def rebind_after_segment(self, chat_id, content, **kwargs):
+        result = await send(self, chat_id, content, **kwargs)
+        async with sessions() as db:
+            item = await db.get(TelegramIntegration, integration_id)
+            item.owner_telegram_id = 123000
+            await db.commit()
+        return result
+
+    monkeypatch.setattr(fake, 'send_message', rebind_after_segment)
+    fake.updates = [ordinary(1, 'Привет')]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    assert len(fake.sent) == 1 and fake.sent[0][0] == OWNER
+    assert 'Готовлю ответ' in fake.sent[0][1]
+    assert not model.requests
+
+
+@pytest.mark.parametrize(("command", "kind", "scopes", "event_text", "delivery", "quoted"), [
+    ("Через 20 минут пришли мне в Telegram список моих задач", "schedule.once", ["tasks.read"], False, "telegram", False),
+    ("Каждый день в 9:00 пришли мне сюда план встреч из календаря", "schedule.daily", ["calendar.read"], False, "telegram", False),
+    ("Когда меня упомянут в чате -100123, пришли мне в Telegram кратко, о чём сообщение", "telegram.mention", [], True, "telegram", False),
+    ("При новом сообщении в чате -100123 кратко перескажи его", "telegram.message", [], True, "app", False),
+    ("При новом сообщении в чате -100123 кратко перескажи его", None, [], False, "app", True),
+])
+async def test_trigger_tool_bound_to_current_private_request(setup, monkeypatch, command, kind, scopes, event_text, delivery, quoted):
+    from app.ai.owner_trigger_tools import TOOL
+    from app.core.models import AutomationRule
+    from app.integrations import telegram_personal_dialogue as dialogue
+
+    _, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    model = Service()
+    model.requests = []
+    model.response = SimpleNamespace(text='', tool_calls=({'id': 'one', 'name': TOOL, 'input': {}},
+                                                          {'id': 'retry', 'name': TOOL, 'input': {}}))
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, 'Объясни' if quoted else command,
+                             **({'reply_to_message': {'text': command}} if quoted else {}))]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    assert (TOOL in {tool['name'] for tool in model.requests[0][1]['tools']}) != quoted
+    async with sessions() as db:
+        rules = (await db.scalars(select(AutomationRule))).all()
+        if quoted:
+            assert rules == []
+        else:
+            [rule] = rules
+            assert rule.trigger_kind == kind
+            if kind.startswith("telegram."):
+                conditions = {"chat_id": -100123}
+                if kind == "telegram.mention":
+                    conditions["mention_target"] = "owner"
+                assert rule.conditions_json == conditions
+                assert rule.rate_limit_json == {"max_executions": 10, "window_seconds": 86400}
+            elif kind == "schedule.daily":
+                integration = await db.get_one(TelegramIntegration, integration_id)
+                assert rule.conditions_json == {"time": "09:00", "timezone": integration.timezone}
+            else:
+                from datetime import datetime
+
+                from app.domains.recurrence import utc
+                job = await db.scalar(select(TelegramPersonalJob))
+                assert datetime.fromisoformat(rule.conditions_json["at"]) == utc(job.owner_message_at) + timedelta(minutes=20)
+            assert rule.actions_json[0]["args"] == {
+                "instruction": command[command.index("пришли" if delivery == "telegram" else "кратко"):],
+                "read_scopes": scopes, "include_event_text": event_text, "delivery": delivery,
+            }

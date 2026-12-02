@@ -547,7 +547,7 @@ async def test_recovery_run_policy_denial_rolls_back_job_and_run_together(setup,
 async def test_recovery_notices_are_bounded_to_twenty_per_iteration(setup):
     async with setup.sessions() as session:
         session.add_all([TelegramPersonalJob(id=f'failed-{index:02}', owner_id='owner',
-            integration_id='integration', telegram_update_id=index,
+            integration_id='integration', telegram_update_id=index, recipient_telegram_id=111, recipient_bot_id=1,
             text=CONTENT, quote=QUOTE, state='failed', error_code='AI_INTERRUPTED', created_at=AT)
             for index in range(25)])
         await session.commit()
@@ -570,7 +570,7 @@ async def test_idle_conversation_uses_latest_message_time(setup, age, same):
     from app.core.models import AIMessage
     async with setup.sessions() as db:
         integration = await db.get(TelegramIntegration, 'integration')
-        old = AIConversation(owner_id='owner', title='Telegram assistant')
+        old = AIConversation(owner_id='owner', title='Telegram assistant', tool_scope_json={'scopes': []})
         db.add(old); await db.flush()
         integration.personal_conversation_id = old.id
         db.add(AIMessage(conversation_id=old.id, role='assistant', content='old', created_at=AT - age))
@@ -580,6 +580,7 @@ async def test_idle_conversation_uses_latest_message_time(setup, age, same):
     async with setup.sessions() as db:
         job = await db.get(TelegramPersonalJob, new_job)
         assert (job.conversation_id == old_id) is same
+        assert (await db.get(AIConversation, job.conversation_id)).tool_scope_json == {'scopes': []}
         assert (await db.get(TelegramIntegration, 'integration')).personal_conversation_id == job.conversation_id
 
 

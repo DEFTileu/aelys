@@ -74,9 +74,27 @@ def history_event_query(arguments: object) -> dict[str, str]:
     return metadata
 
 
-def _eligible_messages(owner_id: str, integration_id: str, current_prompt_id: str):
+def _eligible_messages(owner_id: str, integration_id: str, current_prompt_id: str, project_id: str | None):
     job = TelegramPersonalJob
     completion = AIRunEvent
+    # A pre-provenance run might have inherited private records even when
+    # it did not call a tool itself. Its completion link identifies the
+    # reply. Require certified provenance before trusting inherited scopes.
+    answer = aliased(AIMessage)
+    tracked_completion = select(answer.id).select_from(completion).join(answer, and_(
+        answer.id == completion.payload['reply_message_id'].as_string(),
+        answer.conversation_id == AIRun.conversation_id, answer.role == 'assistant',
+    )).where(completion.run_id == AIRun.id, completion.event_type == 'ai.run.completed',
+             or_(answer.id == AIRun.recallable_reply_id,
+                 completion.payload['history_provenance_version'].as_integer() == 1)).correlate(AIRun).exists()
+    legacy_tool_use = select(completion.id).where(
+        completion.run_id == AIRun.id, completion.event_type.like('ai.tool.%'),
+    ).correlate(AIRun).exists()
+    prior_message = aliased(AIMessage)
+    had_context = select(prior_message.id).where(
+        prior_message.conversation_id == AIRun.conversation_id, prior_message.id != AIRun.prompt_message_id,
+        prior_message.created_at <= AIRun.started_at,
+    ).correlate(AIRun).exists()
     personal_runs = (
         select(AIRun.id.label('run_id'), AIRun.conversation_id, AIRun.prompt_message_id,
                AIRun.started_at, AIRun.completed_at)
@@ -85,7 +103,12 @@ def _eligible_messages(owner_id: str, integration_id: str, current_prompt_id: st
         .where(
             AIRun.owner_id == owner_id, AIRun.status == 'completed', AIRun.deleted_at.is_(None),
             job.owner_id == owner_id, job.integration_id == integration_id,
-            job.state == 'done', job.deleted_at.is_(None),
+            job.state == 'done', job.deleted_at.is_(None), job.quote.is_(None),
+            job.input_kind.in_(('text', 'voice', 'audio')),
+            or_(tracked_completion,
+                and_(AIRun.request_fingerprint.is_(None), ~legacy_tool_use, ~had_context)),
+            job.recipient_bot_id == TelegramIntegration.bot_id,
+            job.recipient_telegram_id == TelegramIntegration.owner_telegram_id,
             TelegramIntegration.owner_id == owner_id, TelegramIntegration.deleted_at.is_(None),
         ).cte('history_personal_runs')
     )
@@ -132,7 +155,7 @@ def _eligible_messages(owner_id: str, integration_id: str, current_prompt_id: st
     )
     return select(AIMessage).join(AIConversation, AIConversation.id == AIMessage.conversation_id).where(
         AIConversation.owner_id == owner_id, AIConversation.deleted_at.is_(None),
-        AIMessage.id != current_prompt_id,
+        AIConversation.project_id == project_id, AIMessage.id != current_prompt_id,
         or_(and_(AIMessage.role == 'user', prompt_matches), and_(AIMessage.role == 'assistant', reply_matches)),
     )
 
@@ -153,19 +176,43 @@ def history_memory_refs(value: object) -> tuple[tuple[str, int], ...]:
 
 async def read_chat_history(
     db: AsyncSession, owner_id: str, integration_id: str, current_prompt_id: str,
-    arguments: Mapping[str, Any],
+    arguments: Mapping[str, Any], *, scopes: frozenset[str] | None = None,
 ) -> Mapping[str, Any]:
+    from .chat_history_tools import _live_project
     from .chat_support import filter_history_messages
 
     args = HistoryQuery.model_validate(arguments)
-    integration = await db.scalar(select(TelegramIntegration.id).where(
-        TelegramIntegration.id == integration_id, TelegramIntegration.owner_id == owner_id,
-        TelegramIntegration.deleted_at.is_(None),
-    ))
-    if integration is None:
+    # Read scalar columns so a cached ORM conversation cannot restore revoked grants.
+    active = (await db.execute(select(
+        AIConversation.project_id, AIConversation.tool_scope_json, AIMessage.created_at,
+    ).select_from(AIMessage)
+        .join(AIConversation, AIMessage.conversation_id == AIConversation.id)
+        .join(AIRun, and_(AIRun.conversation_id == AIConversation.id, AIRun.prompt_message_id == AIMessage.id))
+        .join(TelegramPersonalJob, and_(TelegramPersonalJob.run_id == AIRun.id,
+                                        TelegramPersonalJob.conversation_id == AIConversation.id))
+        .join(TelegramIntegration, TelegramPersonalJob.integration_id == TelegramIntegration.id)
+        .where(AIMessage.id == current_prompt_id, AIMessage.role == 'user',
+               AIConversation.owner_id == owner_id, AIConversation.deleted_at.is_(None), _live_project(owner_id),
+               AIRun.owner_id == owner_id, AIRun.deleted_at.is_(None), AIRun.status == 'running',
+               TelegramPersonalJob.owner_id == owner_id, TelegramPersonalJob.deleted_at.is_(None),
+               TelegramPersonalJob.state == 'running', TelegramPersonalJob.input_kind.in_(('text', 'voice', 'audio')),
+               TelegramPersonalJob.recipient_bot_id == TelegramIntegration.bot_id,
+               TelegramPersonalJob.recipient_telegram_id == TelegramIntegration.owner_telegram_id,
+               TelegramIntegration.id == integration_id, TelegramIntegration.owner_id == owner_id,
+               TelegramIntegration.deleted_at.is_(None), TelegramIntegration.enabled.is_(True),
+               TelegramIntegration.encrypted_token.is_not(None)))).one_or_none()
+    stored = active.tool_scope_json if active is not None else None
+    grants = stored.get('scopes') if isinstance(stored, dict) else None
+    allowed = frozenset(grants) if isinstance(grants, list) and all(isinstance(s, str) for s in grants) else frozenset()
+    if scopes is not None:
+        ceiling = scopes | {'chat_history.read'} if HISTORY_SCOPE in scopes else scopes
+        allowed &= ceiling
+    if active is None or 'chat_history.read' not in allowed:
         return {'error': 'HISTORY_UNAVAILABLE: Personal Telegram history unavailable', 'untrusted': True}
 
-    eligible = _eligible_messages(owner_id, integration_id, current_prompt_id)
+    eligible = _eligible_messages(owner_id, integration_id, current_prompt_id, active.project_id).where(
+        AIMessage.created_at < active.created_at,
+    )
     page = eligible
     if args.start_at is not None and args.end_at is not None:
         page = page.where(AIMessage.created_at >= args.start_at, AIMessage.created_at < args.end_at)
@@ -179,9 +226,14 @@ async def read_chat_history(
     rows = list(await db.scalars(page.order_by(AIMessage.created_at.desc(), AIMessage.id.desc()).limit(args.limit + 1)))
     candidates = rows[:args.limit]
     memory_refs: dict[str, tuple[tuple[str, int], ...]] = {}
-    visible = {message.id for message in await filter_history_messages(db, owner_id, candidates, memory_refs_out=memory_refs)}
+    source_scopes: dict[str, frozenset[str]] = {}
+    visible = {message.id for message in await filter_history_messages(
+        db, owner_id, candidates, scopes=allowed,
+        memory_refs_out=memory_refs, source_scopes_out=source_scopes,
+    )}
     messages: list[dict[str, Any]] = []
     refs: set[tuple[str, int]] = set()
+    used_scopes: set[str] = set()
     remaining_bytes = MAX_PAGE_BYTES
     consumed = 0
     for message in candidates:
@@ -197,9 +249,10 @@ async def read_chat_history(
             messages.append(entry)
             remaining_bytes -= size
             refs.update(memory_refs.get(message.id, ()))
+            used_scopes.update(source_scopes.get(message.id, ()))
         consumed += 1
     return {
         'messages': messages, 'untrusted': True,
         'next_before_message_id': rows[consumed - 1].id if 0 < consumed < len(rows) else None,
-        'memory_refs': tuple(sorted(refs)),
+        'memory_refs': tuple(sorted(refs)), 'source_scopes': tuple(sorted(used_scopes)),
     }

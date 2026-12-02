@@ -15,11 +15,11 @@ def _request(effort=None):
 
 
 def _claude(effort=None):
-    return ClaudeAdapter._payload(object.__new__(ClaudeAdapter), _request(effort))
+    return ClaudeAdapter.payload(_request(effort))
 
 
 def _router(effort=None):
-    return OpenRouterAdapter._payload(object.__new__(OpenRouterAdapter), _request(effort))
+    return OpenRouterAdapter.payload(_request(effort))
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -48,7 +48,7 @@ def _history():
 
 
 def test_claude_replays_tool_calls_and_groups_their_results():
-    payload = ClaudeAdapter._payload(object.__new__(ClaudeAdapter), ProviderRequest("m", _history(), max_tokens=10))
+    payload = ClaudeAdapter.payload(ProviderRequest("m", _history(), max_tokens=10))
     assert payload["system"] == "rules"
     assert payload["messages"][1] == {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "create_task", "input": {"title": "Quiz"}},
                                                                        {"type": "tool_use", "id": "c2", "name": "list_tasks", "input": {}}]}
@@ -57,7 +57,7 @@ def test_claude_replays_tool_calls_and_groups_their_results():
 
 
 def test_openrouter_replays_tool_calls_as_function_calls():
-    messages = OpenRouterAdapter._payload(object.__new__(OpenRouterAdapter), ProviderRequest("m", _history(), max_tokens=10))["messages"]
+    messages = OpenRouterAdapter.payload(ProviderRequest("m", _history(), max_tokens=10))["messages"]
     assert messages[2]["tool_calls"][0] == {"id": "c1", "type": "function", "function": {"name": "create_task", "arguments": '{"title": "Quiz"}'}}
     assert messages[3:] == [{"role": "tool", "tool_call_id": "c1", "content": '{"proposed": true}'}, {"role": "tool", "tool_call_id": "c2", "content": '{"items": []}'}]
 

@@ -212,7 +212,7 @@ async def test_execution_propagates_web_search_flag_to_adapter():
         async def stream(self, request):
             yield "ok"
 
-    model = ModelSpec(ProviderKind.CLAUDE, "m", frozenset({Capability.STREAMING}), 1000,
+    model = ModelSpec(ProviderKind.CLAUDE, "m", frozenset({Capability.STREAMING}), 4096,
                       Decimal(0), Decimal(0), privacy_classes=frozenset({PrivacyClass.PERSONAL}))
     provider = Adapter()
     service = AIExecutionService([model], {ProviderKind.CLAUDE: provider})
@@ -234,7 +234,7 @@ async def test_execution_rejects_search_budget_below_provider_worst_case(kind, b
         async def stream(self, request):
             yield ""
 
-    model = ModelSpec(kind, "m", frozenset(), 1000, Decimal(0), Decimal(0),
+    model = ModelSpec(kind, "m", frozenset(), 4096, Decimal(0), Decimal(0),
                       privacy_classes=frozenset({PrivacyClass.PERSONAL}))
     service = AIExecutionService([model], {kind: NeverCalled()})
     with pytest.raises(BudgetExceeded):
@@ -252,7 +252,7 @@ async def test_execution_records_search_fee_when_response_has_no_citations():
         async def stream(self, request):
             yield ""
 
-    model = ModelSpec(ProviderKind.OPENROUTER, "m", frozenset(), 1000, Decimal(0), Decimal(0),
+    model = ModelSpec(ProviderKind.OPENROUTER, "m", frozenset(), 4096, Decimal(0), Decimal(0),
                       privacy_classes=frozenset({PrivacyClass.PERSONAL}))
     service = AIExecutionService([model], {ProviderKind.OPENROUTER: NoCitationAdapter()})
     result = await service.complete(uuid4(), RoutingRequest(TaskKind.REASONING),

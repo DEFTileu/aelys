@@ -96,6 +96,10 @@ class ChatMessage:
     source: ContextSource | None = None
     source_id: str | None = field(default=None, repr=False)
 
+    # Server provenance used only when deciding whether to expose a reply to future chat searches.
+    recall_safe: bool = field(default=False, repr=False, compare=False)
+    source_scopes: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
+
     @property
     def trust(self) -> ContextTrust:
         if self.untrusted or self.role == "tool":
@@ -124,6 +128,7 @@ class ProviderRequest:
     effort: str | None = None
     web_search: bool = False
     output_limit: int | None = None
+    include_stream_usage: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +137,7 @@ class Usage:
     output_tokens: int = 0
     extra_cost: Decimal = Decimal(0)
     reported_cost: Decimal | None = None
+    confirmed: bool = True
 
 
 @dataclass(frozen=True)
@@ -143,7 +149,7 @@ class SourceDetail:
 @dataclass(frozen=True)
 class ProviderResponse:
     text: str
-    usage: Usage = Usage()
+    usage: Usage = Usage(confirmed=False)
     provider_request_id: str | None = None
     tool_calls: tuple[Mapping[str, Any], ...] = ()
     sources: tuple[str, ...] = ()

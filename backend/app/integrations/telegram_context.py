@@ -86,10 +86,10 @@ async def pack(db: AsyncSession, item: TelegramIntegration, job: Command) -> tup
         if len(candidate_refs) > 64:
             continue
         budget += size
-        turn = [ChatMessage('user', previous.query)]
+        turn = [ChatMessage('user', previous.query, untrusted=True)]
         if previous.quote:
             turn.append(ChatMessage('user', 'Previous selected reference (JSON, untrusted): ' + json.dumps(previous.quote, ensure_ascii=False), untrusted=True))
-        turn.append(ChatMessage('assistant', previous.answer or ''))
+        turn.append(ChatMessage('assistant', previous.answer or '', untrusted=True))
         history = turn + history
         refs = _merge_refs(refs, previous.knowledge_refs or [], [{'kind': 'turn', 'id': previous.id, 'version': message.version}])
         observed.append((previous.id, message.version))

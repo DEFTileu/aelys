@@ -42,6 +42,7 @@ export const SUGGESTIONS: readonly { title: string; hint: string; prompt: string
   { title: 'Plan my day', hint: 'From tasks and calendar', prompt: 'Plan my day around my tasks and calendar', Icon: Sparkles, color: '#6A4CF2', soft: '#EEE8FD' },
   { title: 'Prioritize my tasks', hint: 'What matters most this week', prompt: 'Help me decide what to prioritize this week', Icon: ListChecks, color: '#2F6FE4', soft: '#E4EEFD' },
   { title: 'Review my week', hint: 'Tasks and calendar', prompt: 'Review my week', Icon: ChartColumn, color: '#14966C', soft: '#DCF5EC' },
+  { title: 'Schedule a daily review', hint: 'Approve a daily task summary', prompt: 'Daily at 09:00; read tasks.read: Summarize my open tasks', Icon: ListChecks, color: '#2F6FE4', soft: '#E4EEFD' },
   { title: 'Find in my notes', hint: 'Notes and knowledge base', prompt: 'Find what my notes say about the widget grid', Icon: NotebookText, color: '#B36B00', soft: '#FDF1D9' },
 ]
 
@@ -492,6 +493,9 @@ export function useAi(apiStatus: ApiStatus, compact: boolean) {
   return { voice, root, historyOpen, setHistoryOpen, search, setSearch, running, recovering, checkRun, creationUncertain, retryCreation, forgetRecovery, storageReady, newChat, groups, conversationId, loading, openChat, togglePin, selectedTitle, allProviders, active, applyChoice, isDefault, toggleDefault, scroller, pinned, shown, extras, feedback, lastAssistant, actionCards, unanchored, card, providerId, regenerate, rate, dividers, partial, live, liveSteps, actions, outcome, lastUser, execute, fastest, owner, providers, sharing, ask, sources, knowledgeScope, setKnowledgeScope, setConversationId, setLines, setSources, notice, submit, files, removeFile, pasteFiles, focused, setFocused, field, message, setMessage, draftRows, canSend, cancel, picker, attach, sourcesOpen, setSourcesOpen, toggleSource, costLabel, usedTokens, windowTokens, percent, activeProvider }
 }
 
-export function SourceList({ sources }: { sources: readonly KnowledgeSource[] }) {
+export function SourceList({ sources: refs }: { sources: NonNullable<AIMessage['source_refs_json']> }) {
+  // Chat replies may also carry internal memory or history provenance.
+  const sources = refs.filter((ref): ref is KnowledgeSource => 'note_id' in ref && 'label' in ref)
+  if (!sources.length) return null
   return <details className="knowledge-sources"><summary>Retrieved sources ({sources.length})</summary><ul>{sources.map(source => <li key={source.label}><a href={`/notes?note=${encodeURIComponent(source.note_id)}&version=${source.version}&start=${source.start}`} target="_blank" rel="noopener noreferrer">[{source.label}] {source.title} · v{source.version}{source.heading ? ` · ${source.heading}` : ''}</a><blockquote>{source.excerpt}</blockquote></li>)}</ul></details>
 }
