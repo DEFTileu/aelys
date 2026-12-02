@@ -215,7 +215,7 @@ async def _claim_due(db: AsyncSession, item: TelegramIntegration, at: datetime) 
                          offset_seconds=offset, occurrence_at=occurrence)
             continue
         try:
-            upcoming = next_occurrence(event.starts_at, event.timezone, event.rrule, occurrence)
+            upcoming = next_occurrence(event.starts_at, event.timezone, event.rrule, occurrence, all_day=event.all_day)
             _authorize(item, 'notifications.write')
         except (PolicyDenied, ValueError):
             continue  # Invalid/denied schedules do not block unrelated reminders.

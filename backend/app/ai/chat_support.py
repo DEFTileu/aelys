@@ -21,6 +21,7 @@ from .models import ChatMessage, ContextSource
 from .owner_trigger_tools import TELEGRAM_DAILY_LIMIT
 from .owner_trigger_tools import TOOL as REGISTER_TRIGGER
 from .tools import ToolRegistry, write_identity
+from .trigger_management import PAUSE
 
 
 async def filter_history_messages(
@@ -342,10 +343,10 @@ def system_prompt(timezone: str, *, tools: bool, channel: str = "app", public_to
 
 
 _SOURCE = {"list_tasks": "tasks", "create_task": "tasks", "update_task": "tasks", "complete_task": "tasks",
-           "create_reminder": "tasks", "read_calendar": "calendar", "create_event": "calendar",
+           "create_reminder": "tasks", "read_calendar": "calendar", "find_free_time": "calendar", "create_event": "calendar",
            "read_note": "notes", "create_note": "notes", "search_notes": "notes",
            "search_knowledge": "knowledge", "search_chat_history": "history"}
-_LABEL = {"list_tasks": "Read your tasks", "read_calendar": "Read your calendar", "read_note": "Read a note",
+_LABEL = {"list_tasks": "Read your tasks", "read_calendar": "Read your calendar", "find_free_time": "Checked calendar availability", "read_note": "Read a note",
           "create_task": "Propose a new task", "update_task": "Propose a task change",
           "complete_task": "Propose completing a task", "create_event": "Propose a calendar event",
           "create_reminder": "Propose a reminder", "create_note": "Propose a new note",
@@ -386,6 +387,8 @@ async def _describe(db: AsyncSession, owner_id: str, tool: str, args: Mapping[st
     def item(title: Any, detail: Any = "", meta: Any = "") -> dict[str, str]:
         return {"title": str(title)[:300], "detail": str(detail)[:300], "meta": str(meta)[:100]}
 
+    if tool == PAUSE:
+        return "Pause personal agent trigger", args["name"], [item(args["name"], args["id"], f'Version {args["version"]}')]
     if tool == REGISTER_TRIGGER:
         items = [
             item("Trigger", ", ".join(f"{k}: {v}" for k, v in args["trigger"].items())),
@@ -404,6 +407,11 @@ async def _describe(db: AsyncSession, owner_id: str, tool: str, args: Mapping[st
         if args.get("description"):
             details.append(str(args["description"]))
         return "Create task", str(args.get("title", "")), [item(args.get("title", ""), " · ".join(details), args.get("due_timezone", ""))]
+    if tool == "cancel_alarm":
+        deferred = args["state"] == "telegram_pending"
+        label = "Cancel pending Telegram delivery" if deferred else "Cancel " + args["kind"]
+        when = args["telegram_at"] if deferred else args["notify_at"]
+        return label, args["title"], [item(args["title"], f"{when} ({args['timezone']})", args["id"])]
     if tool == "create_alarm":
         local = datetime.fromisoformat(str(args["notify_at"])).astimezone(ZoneInfo(str(args["timezone"])))
         return "Set " + str(args["kind"]), str(args["title"]), [item(args["title"], local.isoformat(), args["timezone"])]
@@ -431,17 +439,27 @@ def gate_writes(registry: ToolRegistry, db: AsyncSession, owner_id: str, *, conv
             continue
 
         async def propose(arguments: Mapping[str, Any], tool: str = descriptor.name) -> Mapping[str, Any]:
-            if tool == REGISTER_TRIGGER:
+            if tool in {PAUSE, REGISTER_TRIGGER}:
                 existing = await db.scalar(select(AIAction).where(AIAction.run_id == run_id, AIAction.tool == tool))
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status}
-            title, summary, items = await _describe(db, owner_id, tool, arguments)
             action_id = None
             if tool in {"create_task", "create_alarm"}:
                 action_id = write_identity(owner_id, message_id or run_id, "proposal-" + tool)
                 existing = await db.get(AIAction, action_id)
                 if existing:
                     return {"proposed": True, "action_id": existing.id, "status": existing.status, "untrusted": True}
+            if tool == "cancel_alarm":
+                from uuid import NAMESPACE_URL, uuid5
+
+                from .alarm_management import target_is_current
+                action_id = str(uuid5(NAMESPACE_URL, f"aelys:{owner_id}:{message_id}:cancel-alarm"))
+                existing = await db.get(AIAction, action_id)
+                if existing:
+                    return {"proposed": True, "action_id": existing.id, "status": existing.status}
+                if not await target_is_current(db, owner_id, arguments):
+                    raise ValueError("Alarm expired, changed, or already delivered")
+            title, summary, items = await _describe(db, owner_id, tool, arguments)
             action = AIAction(id=action_id, owner_id=owner_id, conversation_id=conversation_id, run_id=run_id, message_id=message_id,
                               tool=tool, arguments_json=dict(arguments), title=title, summary=summary, items_json=items, status="pending")
             if tool == REGISTER_TRIGGER and arguments["trigger"]["kind"] == "schedule.once":

@@ -98,6 +98,7 @@ from .providers import ClaudeAdapter, OpenRouterAdapter
 from .router import supports_tool_calling
 from .secrets import AuthenticatedStreamCipher, SecretRef, SecretStore
 from .tools import ToolDescriptor, ToolRegistry, write_identity
+from .trigger_management import management_request, register_management
 from .turn import run_tool_turn
 
 logger = logging.getLogger(__name__)
@@ -852,9 +853,10 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
             search_enabled = tools_supported and provider.kind in {'claude', 'openrouter'} and 'web.search' in requested_scopes
             effective_scopes = requested_scopes if search_enabled else requested_scopes - {'web.search'}
             trigger_seed = None if attachment_ids or knowledge_scope is not None else owner_trigger_request(last_message.content, timezone, at=last_message.created_at)
+            management = None if attachment_ids or knowledge_scope is not None else management_request(last_message.content)
             trigger_scopes = frozenset({TRIGGER_SCOPE}) if trigger_seed else frozenset()
             use_public_tools = tools_supported and provider.kind in {'claude', 'openrouter'}
-            use_tools = tools_supported and bool(effective_scopes or trigger_seed or use_public_tools)
+            use_tools = tools_supported and bool(effective_scopes or trigger_seed or management or use_public_tools)
             if knowledge_scope is None:
                 from .memory import select_relevant_facts
                 facts = await select_relevant_facts(db, user.id, last_message.content[:2000])
@@ -866,7 +868,7 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                 if not use_tools:
                     chat_messages = (ChatMessage("system", owner_system_prompt(timezone, trigger="app", tool_names=(), at=last_message.created_at)), *chat_messages)
             memory_refs = {ref for chat in chat_messages for ref in chat.memory_refs}
-            recallable = ordinary_history and knowledge_scope is None and not attachment_ids and not memory_refs
+            recallable = ordinary_history and knowledge_scope is None and not attachment_ids and not management and not memory_refs
 
             def answer_refs() -> list[dict]:
                 return [*source_refs, *memory_sources(tuple(sorted(memory_refs)))]
@@ -887,7 +889,7 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                     personal_tool_registry,
                     register_chat_sources,
                 )
-                alarm_enabled = "tasks.read" in effective_scopes and not attachment_ids
+                alarm_enabled = "tasks.read" in effective_scopes and not attachment_ids and not management
                 alarm = None
                 if alarm_enabled:
                     alarm = await alarm_clarification(db, item, last_message, last_message.created_at, timezone)
@@ -896,6 +898,8 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                     at=None if attachment_ids else last_message.created_at, timezone=alarm.timezone if alarm else timezone,
                     allow_alarm=alarm_enabled and (alarm is not None or alarm_request(last_message.content)),
                 )
+                if management:
+                    await register_management(registry, db, user.id, management)
                 if trigger_seed:
                     register_owner_trigger(registry, db, user.id, last_message.id, trigger_seed)
                 register_chat_sources(registry, db, conversation, last_message.id, effective_scopes)
@@ -936,10 +940,16 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                                           **{key: str(payload[key]) for key in ("detail", "source") if payload.get(key)}}
                     proposals += kind == "ai.action.proposed"
                     live.put_nowait(await emit(kind, payload))
+                from .alarm_management import management_registry
+                alarm_tools = await management_registry(db, user.id, prompt=last_message.content, timezone=timezone,
+                                                        at=last_message.created_at) if alarm_enabled else None
+                registry = alarm_tools or registry
                 gate_writes(registry, db, user.id, conversation_id=item.conversation_id, run_id=run_id, message_id=item.prompt_message_id, announce=tool_event)
                 turn_scopes = trigger_scopes | public_scopes
                 if effective_scopes:
                     turn_scopes |= effective_scopes | WRITE_SCOPES | memory_request_scopes(last_message.content)
+                if management:
+                    turn_scopes = frozenset({management.scope})
                 context = PermissionContext(actor=f"ai:{run_id}", scopes=turn_scopes, project_ids=frozenset({conversation.project_id}) if conversation.project_id else frozenset(), policy_id="ai", external_scopes=public_scopes | ({'web.search'} if search_enabled else set()))
                 tool_names = tuple(schema["name"] for schema in registry.schemas(context.scopes))
                 chat_messages = (ChatMessage("system", owner_system_prompt(timezone, trigger="app", tool_names=tool_names, at=last_message.created_at)), *chat_messages)
@@ -1003,7 +1013,9 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                         last_message.source_refs_json = [*prior_refs, *(ref for ref in dependencies if ref not in prior_refs)]
                     if result.recalled_history:
                         source_refs.append({"kind": "chat_history"})
-                    source_refs.extend(history_source_refs(history, result.source_scopes, isolated=bool(attachment_ids)))
+                    source_refs.extend(history_source_refs(
+                        history, result.source_scopes, isolated=bool(attachment_ids or alarm_tools or management),
+                    ))
                     answer = AIMessage(conversation_id=item.conversation_id, role="assistant", content=reply, steps_json=list(steps.values()), source_refs_json=answer_refs())
                     db.add(answer)
                     await db.flush()
@@ -1080,7 +1092,7 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
             completed=await db.execute(update(AIRun).where(AIRun.id==run_id,AIRun.owner_id==user.id,AIRun.status=="running").values(status="completed",completed_at=datetime.now(UTC),token_counts=item.token_counts,cost_estimate=item.cost_estimate))
             if int(getattr(completed, "rowcount", 0) or 0) == 1 and reply_parts:
                 if knowledge_scope is None:
-                    source_refs.extend(history_source_refs(history, isolated=bool(attachment_ids)))
+                    source_refs.extend(history_source_refs(history, isolated=bool(attachment_ids or management)))
                 answer = AIMessage(conversation_id=item.conversation_id, role="assistant", content="".join(reply_parts), source_refs_json=answer_refs())
                 db.add(answer)
                 await db.flush()

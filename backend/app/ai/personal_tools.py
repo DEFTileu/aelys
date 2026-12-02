@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.core.models import (
@@ -22,7 +22,6 @@ from app.core.models import (
 )
 from app.domains import task_service
 from app.domains.api import EventIn, TaskPatchIn, owned_ref, owner_obj
-from app.domains.google_calendar_projection import project_google_calendar_events
 from app.domains.recurrence import utc
 from app.domains.reminders import authorize_reminder_write
 from app.integrations.telegram_models import TelegramPersonalJob
@@ -40,11 +39,10 @@ from pydantic import (
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .calendar_tools import CalendarWindow, owner_occurrences, register_free_time
 from .tools import Handler, ToolDescriptor, ToolRegistry
 
 NOTE_BODY_LIMIT = 12_000
-MAX_CALENDAR_SERIES = 200
-MAX_CALENDAR_OCCURRENCES = 1000
 
 
 class _Args(BaseModel):
@@ -100,17 +98,8 @@ class _NoteRead(_Args):
     note_id: str = Field(min_length=1, max_length=36)
 
 
-class _CalendarRead(_Args):
-    starts_at: AwareDatetime
-    ends_at: AwareDatetime
+class _CalendarRead(CalendarWindow):
     limit: StrictInt = Field(default=50, ge=1, le=100)
-
-    @model_validator(mode='after')
-    def bounded_range(self):
-        span = utc(self.ends_at) - utc(self.starts_at)
-        if not timedelta(0) < span <= timedelta(days=31):
-            raise ValueError('Calendar range must be positive and at most 31 days')
-        return self
 
 
 class _EventCreate(EventIn):
@@ -143,6 +132,8 @@ def register_chat_sources(registry: ToolRegistry, db: AsyncSession, conversation
     from .chat_history_tools import register_chat_history
     from .web_search import register_web_search
 
+    if 'calendar.read' in scopes:
+        register_free_time(registry, db, conversation.owner_id)
     if 'chat_history.read' in scopes:
         register_chat_history(registry, db, conversation.owner_id, conversation.id, prompt_id, project_id=conversation.project_id)
     if 'web.search' in scopes:
@@ -254,22 +245,12 @@ def personal_tool_registry(db: AsyncSession, owner_id: str, event_id: str, *, so
 
     async def read_calendar(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
         args = _CalendarRead.model_validate(arguments)
-        lower, upper = utc(args.starts_at), utc(args.ends_at)
-        rows = (await db.execute(select(CalendarEvent).where(CalendarEvent.owner_id == owner_id)
-            .order_by(CalendarEvent.starts_at, CalendarEvent.id).limit(10001))).scalars().all()
-        if len(rows) > 10000:
-            raise ValueError('CALENDAR_RANGE_LIMIT: Calendar exceeds 10000 records')
-        instances = project_google_calendar_events(list(rows), lower, upper)
-        if len({item.id for item, _, _ in instances}) > MAX_CALENDAR_SERIES:
-            raise ValueError('CALENDAR_RANGE_LIMIT: Narrow the calendar range')
+        instances = await owner_occurrences(db, owner_id, args)
         projected = []
         for item, start, end in instances:
             projected.append({'id': item.id, 'occurrence_id': f'{item.id}:{start.isoformat()}',
                 'title': item.title[:300], 'starts_at': start, 'ends_at': end,
                 'timezone': item.timezone, 'version': item.version, 'project_id': item.project_id})
-            if len(projected) > MAX_CALENDAR_OCCURRENCES:
-                raise ValueError('CALENDAR_RANGE_LIMIT: Narrow the calendar range')
-        projected.sort(key=lambda row: (row['starts_at'], row['id']))
         return jsonable_encoder({'items': projected[:args.limit],
                                   'truncated': len(projected) > args.limit, 'untrusted': True})
 

@@ -311,6 +311,7 @@ async def test_owner_without_marker_allows_web_search_and_blocks_personal_data(s
             calls += 1
             self.requests.append((messages, tools))
             tool_names = [tool["name"] for tool in tools]
+            assert "find_free_time" not in tool_names
             assert set(tool_names) == {"web_search", "get_weather", "get_exchange_rate"}
             combined = "\n".join(m.content for m in messages)
             assert "Личный факт" not in combined
@@ -398,6 +399,7 @@ async def test_owner_with_marker_uses_policy_checked_tools_and_next_call_without
             nonlocal turn_calls
             turn_calls += 1
             tool_names = [tool["name"] for tool in tools]
+            assert "find_free_time" not in tool_names
             self.requests.append((messages, tool_names))
             if turn_calls == 1:
                 assert "create_task" in tool_names

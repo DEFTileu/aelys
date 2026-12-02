@@ -524,7 +524,8 @@ async def test_memory_is_available_after_idle_conversation_rotation(setup, monke
 
 
 @pytest.mark.parametrize('sources,expected,absent', [
-    ([], set(), {'create_task', 'read_note', 'read_calendar', 'search_chat_history', 'web_search'}),
+    (['calendar.read'], {'find_free_time', 'read_calendar'}, {'read_note'}),
+    ([], set(), {'create_task', 'read_note', 'find_free_time', 'read_calendar', 'search_chat_history', 'web_search'}),
     (['knowledge.read'], {'search_knowledge'}, {'read_note', 'search_chat_history', 'web_search'}),
     (['notes.read'], {'read_note', 'create_note'}, {'search_chat_history', 'web_search', 'list_tasks'}),
 ])

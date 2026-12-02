@@ -208,6 +208,12 @@ The Business secretary receives none of these personal calendar records. The
 Google worker uses server Policy Engine checks for local import writes and each
 external read; no Google event write tool exists.
 
+With Calendar enabled, ask «Найди свободные 30 минут завтра с 9 до 18».
+`find_free_time` returns free intervals within that window. Aelys can then
+suggest a start and end time in the owner's time zone. Intervals contain no
+event titles. Imported Google events marked free can overlap a suggested slot.
+Older imports count as busy until a sync supplies their availability.
+
 Owner-approved Business media viewing follow-up: received photo/voice/audio
 metadata is encrypted and exposed only through the owner Messages preview path.
 It grants no model permissions and is not a provider attachment or transcription
@@ -252,6 +258,8 @@ The dispatcher claims the owner/rule/event identity before provider I/O. A dupli
 
 The owner can register these rules in AI Chat or a bound private Telegram conversation. AI Chat previews the schedule, instruction, sources and delivery for approval. A verified private request can register the rule directly. Open **Apps → Automation** to see the time or chat ID and pause a rule.
 
+Ask «Какие у меня есть правила?» to see saved personal-agent triggers, their IDs and whether they are enabled. «Поставь на паузу правило “Ежедневная сводка”» pauses one matching rule. If names repeat, use the ID from the list. The app asks for approval and checks the rule version again. In the owner's private Telegram chat the pause takes effect immediately, including for a private reply still waiting for delivery.
+
 | Owner request in private Telegram | Result |
 |---|---|
 | «Через 20 минут пришли мне в Telegram список моих задач» | One run reads the current tasks and sends the result to the owner's bound Telegram chat. |
@@ -268,6 +276,10 @@ The scheduler checks due rules every 30 seconds while the backend is running. Fo
 ### Timers, alarms and task deadlines
 
 «Поставь таймер на 10 минут» and «Разбуди меня завтра в 07:30» create standalone Aelys alarms. The backend persists the due instant. A five-second worker creates the in-app notification and attempts delivery to the bound private Telegram chat. Quiet hours can defer Telegram delivery. Telegram’s explicit rate-limit response schedules another attempt after its requested delay. The in-app notification remains available if Telegram delivery fails or the recipient changes. Phone sound and lock-screen behavior follow the device's Telegram settings.
+
+With the Tasks source enabled, «Какие таймеры и будильники активны?» lists upcoming alarms and outstanding private Telegram deliveries with IDs and local times. «Отмени таймер Чай» selects an exact title. You can substitute the ID or omit the title when only one timer is pending. App chat shows an approval card. The verified owner’s private Telegram request cancels directly. After the in-app notification has fired, cancellation can only stop an outstanding Telegram delivery.
+
+«Какие будильники стоят на завтра?» filters the list by the local date of the owner's message. «Отмени будильник на 07:30» selects a single matching alarm. If several days have a 07:30 alarm, specify the day, as in «Отмени будильник завтра в 7:30», or use an ID.
 
 For «Будильник завтра», Aelys asks for the missing time. The owner can reply «в 07:30» in the same conversation within 30 minutes. The alarm keeps the date and time zone of the original request.
 

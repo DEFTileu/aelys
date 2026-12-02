@@ -318,6 +318,8 @@ async def run_tool_turn(
                     recalled_history = True
                     recall_results.append((call, output))
                 event_result = {'matches': len(items)} if 'error' not in output else {'error': 'TOOL_ERROR'}
+            elif call.name == "list_alarms" and "items" in output:
+                event_result = {"count": len(output["items"]), "has_more": output["has_more"]}
             elif is_history:
                 tool_refs = history_memory_refs(output.get('memory_refs')) if 'error' not in output else ()
                 if 'error' not in output:

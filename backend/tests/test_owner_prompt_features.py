@@ -11,6 +11,41 @@ CASES_BY_ID = {case["id"]: case for case in json.loads(CASES.read_text())}
 FEATURES = [case for case in CASES_BY_ID.values() if "feature" in case]
 
 
+@pytest.mark.parametrize("case_id, bad_args", [
+    ("ru-alarm-inventory", {"limit": 26}),
+    ("ru-alarm-cancel", {"id": "another-alarm"}),
+    ("ru-trigger-inventory", {"after_id": "unknown"}),
+    ("ru-trigger-pause", {"id": "another-rule"}),
+])
+def test_management_eval_requires_the_granted_tool_and_a_valid_call(case_id, bad_args):
+    case = CASES_BY_ID[case_id]
+    answer = {
+        "ru-alarm-inventory": "Маяк в 07:30.",
+        "ru-alarm-cancel": "Подтвердите отмену в карточке.",
+        "ru-trigger-inventory": "Обзор маяка в 09:40.",
+        "ru-trigger-pause": "Поставил на паузу.",
+    }[case_id]
+    _, inputs, schemas = prompt(case)
+    assert inputs == [{"type": "text", "text": case["input"]}]
+    assert [schema["name"] for schema in schemas] == [case["tool"]]
+    assert assess(case, answer, [(case["tool"], {})])
+    assert not assess(case, answer, [])
+    assert not assess(case, answer, [(case["tool"], bad_args)])
+    if case_id == "ru-alarm-cancel":
+        assert not assess(case, "Будильник отменён. Подтвердите в карточке.", [(case["tool"], {})])
+
+
+def test_free_time_grading_requires_the_requested_instant_and_local_answer():
+    case = CASES_BY_ID["ru-free-calendar-window"]
+    expected = case["arguments"]
+    utc = {**expected, "starts_at": "2026-12-03T04:00Z", "ends_at": "2026-12-03T13:00Z", "limit": 1}
+    answer = "Свободно с 11:00 до 11:30 по времени Алматы."
+    assert assess(case, answer, [("find_free_time", utc)])
+    assert not assess(case, answer, [("find_free_time", {**utc, "duration_minutes": 15})])
+    assert not assess(case, answer, [("find_free_time", {**utc, "starts_at": "2026-12-03T09:00Z"})])
+    assert not assess(case, "Свободно с 06:00 до 06:30.", [("find_free_time", expected)])
+
+
 def test_business_fragments_retain_speakers_and_discriminate_a_new_request():
     fragments = CASES_BY_ID["business-kz-fragments"]
     followup = CASES_BY_ID["business-kz-followup"]
