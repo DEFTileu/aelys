@@ -4,22 +4,20 @@ from types import SimpleNamespace
 
 import pytest
 from app.ai import api as ai_api
-from app.core.models import AIRunEvent
+from app.ai.errors import ProviderError
+from app.core.models import AIRunEvent, AutomationRule
+from app.integrations import telegram_personal_dialogue as dialogue
 from app.integrations import telegram_service as service
-from app.integrations.telegram_models import TelegramIntegration
+from app.integrations.telegram_models import TelegramIntegration, TelegramPersonalJob
 from sqlalchemy import select
 from test_telegram_personal import bound, ordinary
 from test_telegram_personal_dialogue import Service, provider
 
-pytest_plugins = ("test_telegram_business", "test_telegram_agent_delivery")
+pytest_plugins = ("test_telegram_business", "test_telegram_agent_delivery", "test_telegram_personal_dialogue")
 
 
-@pytest.mark.parametrize("intent,quoted", [("list", False), ("pause", False), ("pause", True)])
-async def test_private_trigger_management(setup, monkeypatch, intent, quoted):
-    from app.ai.trigger_management import LIST, PAUSE
-    from app.core.models import AutomationRule
-    from app.integrations import telegram_personal_dialogue as dialogue
-
+@pytest.fixture
+async def trigger_chat(setup):
     _, sessions, fake, integration_id = await bound(setup)
     await provider(sessions, integration_id)
     async with sessions() as db:
@@ -34,7 +32,14 @@ async def test_private_trigger_management(setup, monkeypatch, intent, quoted):
         )
         db.add(rule)
         await db.commit()
-        rule_id = rule.id
+        return sessions, fake, integration_id, rule.id
+
+
+@pytest.mark.parametrize("intent,quoted", [("list", False), ("pause", False), ("pause", True)])
+async def test_private_trigger_management(trigger_chat, monkeypatch, intent, quoted):
+    from app.ai.trigger_management import LIST, PAUSE
+
+    sessions, fake, integration_id, rule_id = trigger_chat
     tool = LIST if intent == "list" else PAUSE
     command = (
         "Какие у меня настроены автозапуски?" if intent == "list" else "Поставь на паузу ежедневную сводку"
@@ -66,6 +71,56 @@ async def test_private_trigger_management(setup, monkeypatch, intent, quoted):
                 and "error" not in r.payload["result"]
                 for r in results
             )
+
+
+@pytest.mark.parametrize("command,tool,already_paused,changed", [
+    ("Поставь на паузу ежедневную сводку", "pause_personal_agent_trigger", False, True),
+    ("Поставь на паузу ежедневную сводку", "pause_personal_agent_trigger", True, False),
+    ("Поставь на паузу Несуществующее", "pause_personal_agent_trigger", False, False),
+    ("Какие у меня настроены автозапуски?", "list_personal_agent_triggers", False, False),
+])
+async def test_owner_receives_confirmed_changes_after_provider_failure(
+    trigger_chat, editable_transport, monkeypatch, command, tool, already_paused, changed
+):
+    sessions, fake, integration_id, rule_id = trigger_chat
+    edits = editable_transport(fake)
+    if already_paused:
+        async with sessions() as db:
+            rule = await db.get_one(AutomationRule, rule_id)
+            rule.enabled, rule.version = False, 2
+            await db.commit()
+
+    class FailAfterTools(Service):
+        async def complete(self, *args, **kwargs):
+            if self.requests:
+                raise ProviderError("synthetic upstream failure", http_status=503)
+            return await super().complete(*args, **kwargs)
+
+    model = FailAfterTools()
+    model.requests = []
+    model.response = SimpleNamespace(text="", tool_calls=(
+        {"id": "first", "name": tool, "input": {}},
+        {"id": "retry", "name": tool, "input": {}},
+    ))
+    monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, command)]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+
+    async with sessions() as db:
+        job = (await db.scalars(select(TelegramPersonalJob))).one()
+        rule = await db.get_one(AutomationRule, rule_id)
+        assert job.state == "failed" and job.error_code == "PROVIDER_UPSTREAM_FAILED"
+        paused = already_paused or changed
+        assert rule.enabled is not paused and rule.version == (2 if paused else 1)
+        recipient, _, notice, _ = edits[-1]
+        assert recipient == job.recipient_telegram_id and job.run_id in notice
+        if changed:
+            assert "Правило на паузе." in notice
+            assert "До сбоя подтверждено изменений: 1." in notice
+        else:
+            assert "Правило на паузе." not in notice and "подтверждено изменений" not in notice
 
 
 async def test_pausing_invalidates_pending_delivery(store):

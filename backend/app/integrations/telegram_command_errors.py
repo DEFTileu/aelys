@@ -97,13 +97,16 @@ def notice(code: str, command_id: str | None = None) -> str:
     return f"{_NOTICES[code]}\nКод: {code}{reference}"
 
 
-def personal_failure_notice(code: str, job_id: str, run_id: str | None, writes: int, tasks_created: int) -> str:
+def personal_failure_notice(code: str, job_id: str, run_id: str | None, writes: int, tasks_created: int,
+                            *, rule_paused: bool = False) -> str:
     run = f"\nЗапуск: {run_id}" if run_id else ""
     effects = ""
     if writes:
         effects = f"\nДо сбоя подтверждено изменений: {writes}."
         if tasks_created:
             effects += f" Создано задач: {tasks_created}."
+        if rule_paused:
+            effects += " Правило на паузе."
         effects += " Проверьте результат перед повтором."
     return f"{notice(code)}{effects}\nЗапрос: {job_id}{run}"
 

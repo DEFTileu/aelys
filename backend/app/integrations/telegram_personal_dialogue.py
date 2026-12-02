@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -48,7 +49,7 @@ from app.ai.owner_time import alarm_request
 from app.ai.owner_trigger_tools import SCOPE as TRIGGER_SCOPE
 from app.ai.owner_trigger_tools import owner_trigger_request, register_owner_trigger
 from app.ai.router import supports_tool_calling
-from app.ai.trigger_management import management_request, register_management
+from app.ai.trigger_management import PAUSE, management_request, register_management
 from app.ai.turn import run_tool_turn
 from app.ai.usage import UsageRecord
 from app.core import db as database
@@ -63,7 +64,7 @@ from app.core.models import (
     Project,
     now,
 )
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from .telegram_answer_format import TEXT_LIMIT, presented_answer_message
 from .telegram_command_errors import error_code, personal_failure_notice, safe_code
@@ -87,11 +88,10 @@ logger = logging.getLogger(__name__)
 PERSONAL_TIMEOUT_SECONDS = 90
 _active_turns: dict[str, asyncio.Task[None]] = {}
 _active_jobs: dict[str, str] = {}
-# The source of a turn decides what it may do, not the wording of the request:
-# Russian phrasing is too varied to classify, and writes are versioned and
-# there is no delete tool. Quotes and files are untrusted, so they stay read-only.
-_WRITE_TOOLS = frozenset({'create_task', 'update_task', 'complete_task', 'create_note',
-                          'create_event', 'create_reminder', 'remember', 'forget', 'create_alarm', 'cancel_alarm', 'register_personal_agent_trigger'})
+# Older tool result events predate the server's confirmed_write field.
+_LEGACY_WRITE_TOOLS = frozenset({'create_task', 'update_task', 'complete_task', 'create_note',
+                                 'create_event', 'create_reminder', 'remember', 'forget', 'create_alarm',
+                                 'cancel_alarm', 'register_personal_agent_trigger', PAUSE})
 _READ_SCOPES = frozenset({'tasks.read', 'notes.read', 'calendar.read'})
 _DOMAIN_WRITES = {
     'tasks.read': {'tasks.write', 'reminders.write'},
@@ -222,11 +222,17 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
         if notify and code != CANCELLED:
             if job.run_id:
                 tool_name = AIRunEvent.payload['tool'].as_string()
-                rows = await db.execute(select(tool_name, func.count()).where(
-                    AIRunEvent.run_id == job.run_id, AIRunEvent.event_type == 'ai.tool.approved',
-                    tool_name.in_(_WRITE_TOOLS),
-                ).group_by(tool_name))
-                writes = {name: count for name, count in rows}
+                output = AIRunEvent.payload['result']
+                resource_id = output['id'].as_string()
+                confirmed = AIRunEvent.payload['confirmed_write'].as_boolean()
+                # Retries can return the same durable resource and version under different call IDs.
+                receipts = select(tool_name, func.coalesce(resource_id, AIRunEvent.payload['call_id'].as_string()),
+                                  output['version'].as_integer()).distinct().where(
+                    AIRunEvent.run_id == job.run_id, AIRunEvent.event_type == 'ai.tool.result',
+                    or_(confirmed.is_(True), and_(confirmed.is_(None), tool_name.in_(_LEGACY_WRITE_TOOLS),
+                                                  resource_id.is_not(None), output['error'].as_string().is_(None))),
+                )
+                writes = Counter(name for name, _, _ in await db.execute(receipts))
             authorize(item, 'notifications.write')
             db.add(Notification(owner_id=job.owner_id, kind='telegram.personal.failed', title='Assistant request failed',
                                 body=None, data_json={'job_id': job.id, 'code': code}, dedup_key=f'telegram-personal-failed:{job.id}'))
@@ -237,7 +243,8 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
     try:
         await _send_owner(
             integration_id, STOPPED if code == CANCELLED
-            else personal_failure_notice(code, job_id, run_id, sum(writes.values()), writes.get('create_task', 0)),
+            else personal_failure_notice(code, job_id, run_id, sum(writes.values()), writes.get('create_task', 0),
+                                        rule_paused=bool(writes.get(PAUSE))),
             job_id=job_id, progress=progress,
         )
     except Exception:  # noqa: BLE001 - no request bodies or provider/token errors in logs

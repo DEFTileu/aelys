@@ -179,6 +179,8 @@ def register_pause(
         if updated is None:
             raise ValueError("Trigger changed. Request a new pause.")
         receipt = {"id": args["id"], "version": updated, "enabled": False}
+        if updated == args["version"]:
+            receipt["changed"] = False
         return receipt
 
     registry.register(

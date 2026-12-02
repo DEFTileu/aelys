@@ -336,8 +336,11 @@ async def run_tool_turn(
                     event_result = {'error': search_code if search_code in {
                         'POLICY_DENIED', 'BUDGET_EXCEEDED', 'SEARCH_UNAVAILABLE',
                     } else 'TOOL_ERROR'}
+            confirmed_write = (write and 'error' not in output and not output.get('proposed')
+                               and output.get('changed') is not False and output.get('forgotten') is not False)
             await emit('ai.tool.result', tool=call.name, call_id=call.call_id,
                        result=event_result,
+                       **({'confirmed_write': confirmed_write} if write else {}),
                        **({'query': query} if is_search else {}))
             if (call.name == "remember" and output.get("remembered") is True
                     and isinstance(output.get("id"), str) and type(output.get("version")) is int):
