@@ -42,7 +42,7 @@ def instructions(case: dict[str, Any], names: tuple[str, ...]) -> str:
             return _SYSTEM + " Use real web search and base the explanation on its sources."
         return _SYSTEM + " Answer from general knowledge; do not claim to have searched the web."
     at = datetime.fromisoformat(case["received_at"]) if "received_at" in case else None
-    return owner_system_prompt("UTC", trigger=trigger, tool_names=names, at=at)
+    return owner_system_prompt(case.get("timezone", "UTC"), trigger=trigger, tool_names=names, at=at)
 
 
 def tool_specs(case: dict[str, Any]) -> list[dict]:
@@ -63,7 +63,12 @@ def tool_specs(case: dict[str, Any]) -> list[dict]:
     alarm = at is not None and alarm_request(case["input"])
     registry = personal_tool_registry(db, "owner", "run", at=at, allow_alarm=alarm)
     names = [case["tool"]]
-    if at is not None:
+    if case["tool"] == "find_free_time":
+        from app.ai.calendar_tools import register_free_time
+
+        register_free_time(registry, db, "owner")
+        names = ["read_calendar", "find_free_time"]
+    elif at is not None:
         names = ["create_task", "create_reminder"]
         if alarm:
             names.append("create_alarm")
@@ -133,6 +138,22 @@ def task_list_result(case: dict[str, Any], arguments: dict) -> dict:
     return {"items": items[:args.limit], "truncated": len(items) > args.limit, "untrusted": True}
 
 
+def calendar_result(case: dict[str, Any], arguments: dict) -> dict:
+    from app.ai.calendar_tools import FreeTimeArgs
+    from pydantic import ValidationError
+
+    try:
+        window = FreeTimeArgs.model_validate(arguments)
+    except ValidationError:
+        return {"error": "Invalid calendar window"}
+    expected = FreeTimeArgs.model_validate(case["arguments"])
+    if (window.starts_at, window.ends_at, window.duration_minutes) != (
+        expected.starts_at, expected.ends_at, expected.duration_minutes
+    ):
+        return {"error": "No fixture for this window"}
+    return case["result"]
+
+
 def assess(case: dict[str, Any], answer: str, calls: list[tuple[str, dict]]) -> bool:
     if "feature" in case:
         from scripts.owner_prompt_features import feature_passes
@@ -151,7 +172,10 @@ def assess(case: dict[str, Any], answer: str, calls: list[tuple[str, dict]]) -> 
             title = arguments.pop("title", None)
             if title is not None and (not isinstance(title, str) or not 1 <= len(title) <= 300):
                 return False
-        if json.dumps(arguments, sort_keys=True) != json.dumps(case["arguments"], sort_keys=True):
+        if name == "find_free_time":
+            if "error" in calendar_result(case, arguments):
+                return False
+        elif json.dumps(arguments, sort_keys=True) != json.dumps(case["arguments"], sort_keys=True):
             return False
     elif (
         not calls
@@ -302,6 +326,9 @@ def run_case(proc: subprocess.Popen[str], cwd: Path, case: dict[str, Any]) -> tu
                 output = history_result(case, params["arguments"], len(calls))
             if tool == "list_tasks":
                 output = task_list_result(case, params["arguments"])
+                success = "error" not in output
+            if tool == "find_free_time":
+                output = calendar_result(case, params["arguments"])
                 success = "error" not in output
             from app.ai.untrusted import UntrustedData
 
