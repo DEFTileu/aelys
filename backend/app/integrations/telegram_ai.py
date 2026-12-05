@@ -6,6 +6,7 @@ transaction, concurrency control, and any eventual Telegram send.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -65,6 +66,7 @@ class BusinessDecision:
     sticker: dict[str, str | None] | None = None
     error_code: str | None = None
     run_id: str | None = None
+    provider_called: bool = False
 
 
 class _DecisionPayload(BaseModel):
@@ -153,8 +155,11 @@ async def generate_business_draft(
     conversation = AIConversation(owner_id=integration.owner_id, title="TelegramBusiness", tool_scope_json={}, deleted_at=datetime.now(UTC))
     db.add(conversation)
     await db.flush()
+    # The source binding outlives a retry's relink, so an earlier attempt's trace stays reachable.
+    binding = {"business_message_id": message.id,
+               "business_text_hash": hashlib.sha256((message.text or "").encode()).hexdigest()}
     run = AIRun(id=str(uuid4()), owner_id=integration.owner_id, conversation_id=conversation.id, prompt_message_id=None,
-                provider="unknown", model=integration.model or "auto", status="running", tool_scope_json={},
+                provider="unknown", model=integration.model or "auto", status="running", tool_scope_json=binding,
                 started_at=datetime.now(UTC))
     db.add(run)
     await db.flush()
@@ -177,7 +182,15 @@ async def generate_business_draft(
         raise TelegramAIError(code, run_id=run.id) from None
     run.status, run.completed_at = "completed", datetime.now(UTC)
     await record_run_completed(db, run.id, decision.action, provider_called=attempt.provider_called)
-    return replace(decision, run_id=run.id)
+    return replace(decision, run_id=run.id, provider_called=attempt.provider_called)
+
+
+async def discard_business_draft(db: AsyncSession, decision: BusinessDecision, code: str) -> None:
+    """Fail the finished run of a draft that will never be used, keeping its charges."""
+    run = await db.get(AIRun, decision.run_id) if decision.run_id else None
+    if run is not None and run.status == "completed":
+        run.status, run.completed_at = "failed", datetime.now(UTC)
+        await record_run_failed(db, run.id, code, provider_called=decision.provider_called)
 
 
 async def _draft(db: AsyncSession, integration: TelegramIntegration, message: TelegramBusinessMessage,

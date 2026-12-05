@@ -517,7 +517,11 @@ async def check_automatic_reply_current(db: AsyncSession, item: TelegramIntegrat
 async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: TelegramBusinessMessage, version: int, *, automatic: bool = False) -> TelegramBusinessMessage:
     if message.media_metadata and (message.media or {}).get("kind") not in {"sticker", "photo"}:
         raise error(409, "TELEGRAM_MEDIA_PREVIEW_ONLY", "Медиа доступно для просмотра владельцу; ответьте вручную.")
-    from .telegram_ai import TelegramAIError, generate_business_draft
+    from .telegram_ai import (
+        TelegramAIError,
+        discard_business_draft,
+        generate_business_draft,
+    )
     if not item.enabled or not item.encrypted_token or message.deleted_at or message.direction != "inbound":
         raise error(409, "TELEGRAM_MESSAGE_UNAVAILABLE", "Сообщение недоступно для ответа.")
     async with TelegramClient(decrypt_secret(item.encrypted_token)) as client:
@@ -534,11 +538,13 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
         raise error(409, "VERSION_CONFLICT", "Сообщение уже изменено. Обновите список.")
     await db.refresh(message)
     claimed_version = message.version
+    draft = None
     try:
         draft = await generate_business_draft(db, item, message)
         await db.refresh(item)
         if not item.enabled or not item.encrypted_token:
-            raise TelegramAIError("TELEGRAM_PAUSED")
+            await discard_business_draft(db, draft, "TELEGRAM_PAUSED")
+            raise TelegramAIError("TELEGRAM_PAUSED", run_id=draft.run_id)
         if automatic:
             await check_automatic_reply_current(db, item, message)
         terminal = draft.action != "reply"
@@ -584,8 +590,8 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
         await db.execute(update(TelegramBusinessMessage).where(
             TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version,
             TelegramBusinessMessage.draft_status == "generating",
-        ).values(draft_status="failed", draft_error_code=detail.get("code", "VERSION_CONFLICT"),
-                 version=TelegramBusinessMessage.version + 1))
+        ).values(draft_status="failed", draft_run_id=draft.run_id if draft else None,
+                 draft_error_code=detail.get("code", "VERSION_CONFLICT"), version=TelegramBusinessMessage.version + 1))
         await db.commit()
         raise
     await db.refresh(message)

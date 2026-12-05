@@ -507,9 +507,16 @@ async def test_pause_during_generation_prevents_send(setup, monkeypatch):
         await session.commit()
     entered, release = asyncio.Event(), asyncio.Event()
     async def generate(session, integration, message):
+        from app.core.models import AIConversation, AIRun
         entered.set()
         await release.wait()
-        return BusinessDecision("reply", "answer", None)
+        chat = AIConversation(owner_id=integration.owner_id, title="TelegramBusiness", tool_scope_json={}, deleted_at=now())
+        session.add(chat)
+        await session.flush()
+        run = AIRun(owner_id=integration.owner_id, conversation_id=chat.id, provider="claude", model="m", status="completed")
+        session.add(run)
+        await session.flush()
+        return BusinessDecision("reply", "answer", None, run_id=run.id, provider_called=True)
     monkeypatch.setattr(telegram_ai, "generate_business_draft", generate)
     task = asyncio.create_task(service.auto_reply_once(item["id"]))
     await asyncio.wait_for(entered.wait(), 2)
@@ -520,8 +527,13 @@ async def test_pause_during_generation_prevents_send(setup, monkeypatch):
     await task
     assert not fake.sent
     async with sessions() as session:
+        from app.core.models import AIRun, AIRunEvent
         obj = await session.get(TelegramBusinessMessage, row["id"])
         assert obj.draft_status == "failed" and obj.draft_error_code == "TELEGRAM_PAUSED"
+        # The discarded draft's run fails with the reason and stays linked for its trace.
+        run = await session.get(AIRun, obj.draft_run_id)
+        failed = await session.scalar(select(AIRunEvent.payload).where(AIRunEvent.run_id == run.id))
+        assert run.status == "failed" and failed == {"code": "TELEGRAM_PAUSED", "provider_called": True}
 
 
 @pytest.mark.asyncio

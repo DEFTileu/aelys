@@ -4,11 +4,12 @@ A delivered answer certifies its question and answer. A run that ended without
 a delivered answer still resolves to its live source message, with no answer.
 """
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 
 from app.core.models import AIConversation, AIMessage, AIRun
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Select, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -101,11 +102,12 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
                 return DeliveredAnswer(job.query, job.answer, message.sent_at, job.quote, urls,
                                        chat_title=message.chat_title or None)
     elif chat.title == "TelegramBusiness":
-        # Edits, deletions and owner-edited sends clear draft_run_id, so they resolve to nothing.
-        linked = (await db.execute(scope.add_columns(connection).where(
-            source.draft_run_id == run.id, source.direction == "inbound", source.sender_id == source.chat_id,
-        ))).one_or_none()
-        if not linked or linked[1].rights.get("can_reply") is not True:
+        # Edits, deletions and owner-edited sends clear draft_run_id; an unlinked run falls back to its binding.
+        inbound = scope.add_columns(connection).where(source.direction == "inbound", source.sender_id == source.chat_id)
+        linked = (await db.execute(inbound.where(source.draft_run_id == run.id))).one_or_none()
+        if not linked:
+            return await _earlier_business_attempt(db, inbound, run)
+        if linked[1].rights.get("can_reply") is not True:
             return None
         message = linked[0]
         title = message.chat_title or None
@@ -119,3 +121,19 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
             if answer_text:
                 return DeliveredAnswer(message.text, answer_text, message.sent_at, chat_title=title)
     return None
+
+
+async def _earlier_business_attempt(db: AsyncSession, inbound: Select, run: AIRun) -> DeliveredAnswer | None:
+    """A retry relinks the source. An earlier attempt still opens while its question is unchanged."""
+    message_id, text_hash = run.tool_scope_json.get("business_message_id"), run.tool_scope_json.get("business_text_hash")
+    if not isinstance(message_id, str) or not isinstance(text_hash, str):
+        return None
+    found = (await db.execute(inbound.where(TelegramBusinessMessage.id == message_id))).one_or_none()
+    if not found or found[1].rights.get("can_reply") is not True:
+        return None
+    message = found[0]
+    # An edited question no longer matches, and a later send never shows under an earlier generated draft.
+    if (hashlib.sha256((message.text or "").encode()).hexdigest() != text_hash
+            or (run.status == "completed" and message.draft_status == "sent")):
+        return None
+    return DeliveredAnswer(message.text, None, message.sent_at, chat_title=message.chat_title or None)

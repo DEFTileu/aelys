@@ -172,3 +172,34 @@ async def test_local_media_handoff_never_reaches_provider_and_hides_file_id(setu
     assert "голосовое" in card["outcome_note"] and card["error"] is None
     raw = json.dumps(card, ensure_ascii=False)
     assert "private-file-id" not in raw and PRIVATE not in raw
+
+
+@pytest.mark.parametrize("change", ["edit", "delete"])
+async def test_failure_link_survives_a_manual_retry_until_the_question_changes(setup, monkeypatch, change):
+    client, sessions, fake = setup
+    decision = json.dumps({"action": "reply", "text": "A generated answer", "owner_note": None})
+    requests = await harness(client, sessions, fake, monkeypatch, ["hello"], instructions=f"Телефон {PHONE}",
+                             decision=decision)
+    assert requests == []
+    first, = fake.sent[-1][2]["reply_markup"]["inline_keyboard"][0]
+    first_run = first["url"].rsplit("run__", 1)[1]
+    async with sessions.begin() as db:
+        item = (await db.scalars(select(TelegramIntegration))).one()
+        item.instructions = PRIVATE
+        source = await db.scalar(select(TelegramBusinessMessage).where(TelegramBusinessMessage.draft_run_id == first_run))
+    retry = await client.post(f"{PREFIX}/messages/{source.id}/draft", json={"version": source.version})
+    assert retry.status_code == 200, retry.text
+    async with sessions() as db:
+        relinked = await db.get(TelegramBusinessMessage, source.id)
+    assert len(requests) == 1 and relinked.draft_status == "ready" and relinked.draft_run_id not in {None, first_run}
+    card = await delivered_card(client, first["url"], token=TOKEN, user_id=OWNER)
+    assert (card["status"], card["outcome"], card["question"], card["answer"]) == ("failed", "blocked", "hello", None)
+    assert "555-12-34" not in json.dumps(card, ensure_ascii=False)
+    if change == "edit":
+        update = message(20, "edited", kind="edited_business_message", message_id=source.telegram_message_id)
+    else:
+        update = {"update_id": 20, "deleted_business_messages": {
+            "business_connection_id": "business-1", "chat": {"id": CUSTOMER, "type": "private"},
+            "message_ids": [source.telegram_message_id]}}
+    await ingest(sessions, item.id, update, fake)
+    await delivered_card(client, first["url"], token=TOKEN, user_id=OWNER, status=404)
