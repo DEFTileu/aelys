@@ -53,6 +53,7 @@ async def state(tmp_path, monkeypatch):
         result = SimpleNamespace(provider=SimpleNamespace(value="claude"), model="model-x", response=SimpleNamespace(text='{"action":"reply","text":"A helpful reply","owner_note":null}', tool_calls=()), usage=SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=4), estimated_cost=Decimal("0.012")))
         class FakeService:
             models = (ModelSpec(ProviderKind.CLAUDE, 'model-x', frozenset({Capability.IMAGES}), 100000, Decimal(0), Decimal(0)),)
+            last_provider_called = True
 
             def select(self, request):
                 return ModelRouter(self.models).choose(request)
@@ -505,6 +506,8 @@ async def test_sensitive_block_is_a_durable_failed_run_naming_the_input(state, m
     else:
         (await db.get(TelegramBusinessMessage, where)).text = f"my number {phone}"
     class EgressService:
+        last_provider_called = False
+
         def select(self, request):
             return SimpleNamespace(provider=ProviderKind.CLAUDE, model="model-x")
 

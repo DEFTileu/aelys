@@ -169,8 +169,7 @@ async def generate_business_draft(
         else:
             code = error_code(exc, "AI_UNAVAILABLE")
         if isinstance(exc, SensitiveDataBlocked):
-            # Both egress checks run before HTTP I/O. Name the labeled Business input when it is the cause.
-            attempt.provider_called = False
+            # Name the labeled Business input when it is the cause.
             categories, sources = diagnose_sensitive_parts(attempt.parts)
             exc = SensitiveDataBlocked(categories=categories or exc.categories, sources=sources or exc.sources)
         run.status, run.completed_at = "failed", datetime.now(UTC)
@@ -335,8 +334,10 @@ async def _draft(db: AsyncSession, integration: TelegramIntegration, message: Te
     run.model = route.model
     await record_run_started(db, run.id, provider=getattr(route.provider, "value", route.provider), model=route.model,
                              history_message_count=len(selected) - 1)
-    attempt.provider_called = True
-    result = await asyncio.wait_for(service.complete(UUID(run.id), request, messages, max_tokens=800, tools=()), timeout=60)
+    try:
+        result = await asyncio.wait_for(service.complete(UUID(run.id), request, messages, max_tokens=800, tools=()), timeout=60)
+    finally:
+        attempt.provider_called = service.last_provider_called
     # Record even an unusable response: it still incurred provider charges.
     run.provider, run.model = getattr(result.provider, "value", result.provider), result.model
     run.token_counts = {"input": result.usage.usage.input_tokens, "output": result.usage.usage.output_tokens}

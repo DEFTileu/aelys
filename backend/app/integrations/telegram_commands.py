@@ -244,9 +244,11 @@ async def _process(job_id: str) -> None:
             await db.flush()
             await record_run_started(db, run.id, provider=provider.kind, model=run.model, history_message_count=len(history))
             await db.commit()
-            provider_called = True
-            result = await runtime.complete(UUID(run.id), routing, tuple(messages),
-                                            max_tokens=600, tools=(), web_search=job.kind == "search")
+            try:
+                result = await runtime.complete(UUID(run.id), routing, tuple(messages),
+                                                max_tokens=600, tools=(), web_search=job.kind == "search")
+            finally:
+                provider_called = runtime.last_provider_called
             # Charges survive a later refusal, edit, disconnect or send failure.
             run.cost_estimate = result.usage.estimated_cost
             run.token_counts = {"input": result.usage.usage.input_tokens, "output": result.usage.usage.output_tokens}
@@ -283,8 +285,7 @@ async def _process(job_id: str) -> None:
                 if current.run_id:
                     await db.execute(update(AIRun).where(AIRun.id == current.run_id, AIRun.status == "running").values(status="failed", completed_at=now()))
                     if isinstance(exc, SensitiveDataBlocked):
-                        # Egress checks run before HTTP I/O. Name the command input that holds the data.
-                        provider_called = False
+                        # Name the command input that holds the data.
                         categories, sources = diagnose_sensitive_parts(parts)
                         exc = SensitiveDataBlocked(categories=categories or exc.categories, sources=sources or exc.sources)
                     await record_run_failed(db, current.run_id, code, provider_called=provider_called, error=exc)

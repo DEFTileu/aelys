@@ -131,6 +131,8 @@ async def test_disabled_knowledge_during_generation_cancels_edit(setup, monkeypa
         note_id = note.id
 
     class Revoking:
+        last_provider_called = True
+
         async def complete(self, *args, **kwargs):
             async with sessions() as db:
                 (await db.get(Note, note_id)).knowledge_enabled = False

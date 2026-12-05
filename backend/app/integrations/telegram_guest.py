@@ -73,7 +73,7 @@ from .telegram_answer_format import (
 from .telegram_command_errors import error_code
 from .telegram_models import TelegramGuestJob, TelegramIntegration
 from .telegram_personal import authorize
-from .telegram_trace_steps import provider_reached, record_run_failed
+from .telegram_trace_steps import record_run_failed
 from .telegram_transport import TelegramError
 from .telegram_turn_progress import (
     CANCELLED,
@@ -654,7 +654,7 @@ async def _deliver_guest_reply(
 
 async def _failure(
     job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), reply: bool = True, progress: TurnProgress | None = None,
-    error: BaseException | None = None,
+    error: BaseException | None = None, provider_called: bool | None = None,
 ) -> None:
     guest_query_id: str | None = None
     integration_id: str | None = None
@@ -678,7 +678,7 @@ async def _failure(
         if job.run_id and await fail_run(db, job.run_id, job.owner_id, usage):
             code = job.error_code = CANCELLED
         elif job.run_id:
-            await record_run_failed(db, job.run_id, code, provider_called=provider_reached(code, used=bool(usage)), error=error)
+            await record_run_failed(db, job.run_id, code, provider_called=True if usage else provider_called, error=error)
         run_id = job.run_id
         await db.commit()
 
@@ -1034,6 +1034,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
         await _failure(
             job_id, code, usage=tuple(service.usage.records()) if service else (),
             progress=progress if progress.run_id is not None else None, error=exc,
+            provider_called=bool(service and service.last_provider_called),
         )
 
 

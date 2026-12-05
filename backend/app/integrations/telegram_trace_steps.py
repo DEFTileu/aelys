@@ -33,8 +33,6 @@ TOOL_LABELS = {
     "web_search": "Поиск в интернете",
     HISTORY_TOOL: "Чтение истории чата",
 }
-# Failures raised before any request of the run can leave for the provider.
-_LOCAL_FAILURES = frozenset({"SENSITIVE_DATA_BLOCKED", "PROVIDER_REQUIRED", "BUDGET_EXCEEDED", "MODEL_UNAVAILABLE"})
 
 
 async def _append(db: AsyncSession, run_id: str, kind: str, payload: dict[str, Any]) -> None:
@@ -42,13 +40,6 @@ async def _append(db: AsyncSession, run_id: str, kind: str, payload: dict[str, A
     db.add(AIRunEvent(run_id=run_id, sequence=sequence, event_id=f"{run_id}:{sequence}",
                       event_type=kind, payload=payload))
     await db.flush()
-
-
-def provider_reached(code: str, *, used: bool) -> bool | None:
-    """Whether any request of a multi-step run reached the provider, when the evidence says so."""
-    if used or (code.startswith("PROVIDER_") and code != "PROVIDER_REQUIRED"):
-        return True
-    return False if code in _LOCAL_FAILURES else None
 
 
 async def record_run_started(db: AsyncSession, run_id: str, *, provider: str, model: str,

@@ -57,6 +57,8 @@ async def configured(setup, monkeypatch):
         usage=SimpleNamespace(usage=SimpleNamespace(input_tokens=20, output_tokens=15), estimated_cost=Decimal('0.01')))
 
     class FakeService:
+        last_provider_called = True
+
         def select(self, routing):
             return SimpleNamespace(provider=result.provider, model=result.model)
 
@@ -152,6 +154,23 @@ async def test_search_without_evidence_only_notifies_owner_and_accounts_usage(se
         assert (await db.execute(select(AIRun))).scalar_one().cost_estimate == Decimal('0.01')
 
 
+async def test_locally_rejected_search_records_no_provider_call(setup, monkeypatch):
+    from app.ai.execution import AIExecutionService
+    from app.core.models import AIRunEvent
+    _, sessions, fake, integration_id, _, _ = await configured(setup, monkeypatch)
+    # A real execution service with no eligible model refuses before any adapter call.
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: AIExecutionService([], {}))
+    await ingest(sessions, integration_id, command_update('/search Proxmox'), fake)
+    await run_command(integration_id)
+    job = (await jobs(sessions))[0]
+    assert (job.state, job.error_code) == ('failed', 'MODEL_UNAVAILABLE')
+    async with sessions() as db:
+        assert (await db.get(AIRun, job.run_id)).status == 'failed'
+        failed = await db.scalar(select(AIRunEvent).where(AIRunEvent.run_id == job.run_id,
+                                                         AIRunEvent.event_type == 'ai.run.failed'))
+    assert failed.payload == {'code': 'MODEL_UNAVAILABLE', 'provider_called': False}
+
+
 @pytest.mark.parametrize('patch', [
     {'from': {'id': CUSTOMER}}, {'from': {'id': OWNER, 'is_bot': True}},
     {'sender_business_bot': {'id': 1}}, {'forward_origin': {'type': 'user'}},
@@ -191,6 +210,8 @@ async def test_edit_during_generation_suppresses_customer_send(setup, monkeypatc
     _, sessions, fake, integration_id, _calls, result = await configured(setup, monkeypatch)
 
     class EditingService:
+        last_provider_called = True
+
         async def complete(self, *args, **kwargs):
             async with sessions() as db:
                 row = (await db.execute(select(telegram_models.TelegramBusinessMessage).where(
@@ -519,6 +540,8 @@ async def test_ai_failure_notifies_owner_with_safe_code_and_command_reference(se
     _, sessions, fake, integration_id, _, _ = await configured(setup, monkeypatch)
 
     class BrokenService:
+        last_provider_called = False
+
         async def complete(self, *args, **kwargs):
             raise ModelUnavailable('sk-private-secret private prompt')
 
@@ -544,6 +567,8 @@ async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, mon
     client, sessions, fake, integration_id, calls, _ = await configured(setup, monkeypatch)
 
     class EgressService:
+        last_provider_called = False
+
         async def complete(self, run_id, routing, messages, **kwargs):
             ensure_safe_request(ProviderRequest('test-model', messages))
             calls.append(messages)

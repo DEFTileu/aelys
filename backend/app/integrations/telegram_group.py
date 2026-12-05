@@ -45,11 +45,7 @@ from .telegram_command_errors import error_code
 from .telegram_models import TelegramGroup, TelegramGroupMessage, TelegramIntegration
 from .telegram_personal import authorize
 from .telegram_task_suggestions import lock_integration
-from .telegram_trace_steps import (
-    provider_reached,
-    record_run_failed,
-    tool_step_recorder,
-)
+from .telegram_trace_steps import record_run_failed, tool_step_recorder
 
 logger = logging.getLogger(__name__)
 _HISTORY_SCOPE = "telegram.group.history"
@@ -334,7 +330,7 @@ async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGr
         run.status = "failed"
         logger.info("Telegram group generation unavailable")
         code = "AI_TIMEOUT" if isinstance(exc, TimeoutError) else error_code(exc, "AI_ERROR")
-        await record_run_failed(db, run.id, code, provider_called=provider_reached(code, used=bool(run.token_counts)), error=exc)
+        await record_run_failed(db, run.id, code, provider_called=bool(run.token_counts) or service.last_provider_called, error=exc)
         # The fallback still carries the owner-only trace link of this failed run.
         return "Не удалось получить ответ. Попробуй ещё раз.", run.id
     finally:

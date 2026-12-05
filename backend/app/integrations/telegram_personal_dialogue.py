@@ -77,7 +77,7 @@ from .telegram_personal_queue import (
     claim_personal_job,
     notify_interrupted_personal_jobs,
 )
-from .telegram_trace_steps import provider_reached, record_run_failed
+from .telegram_trace_steps import record_run_failed
 from .telegram_turn_progress import (
     CANCELLED,
     STOPPED,
@@ -208,7 +208,8 @@ class _LiveDraft:
 
 
 async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), notify: bool = True,
-                   progress: TurnProgress | None = None, error: BaseException | None = None) -> None:
+                   progress: TurnProgress | None = None, error: BaseException | None = None,
+                   provider_called: bool | None = None) -> None:
     async with database.SessionLocal() as db:
         job = await db.get(TelegramPersonalJob, job_id)
         if not job or job.state != 'running':
@@ -222,7 +223,7 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
         if job.run_id and await fail_run(db, job.run_id, job.owner_id, usage):
             code = job.error_code = CANCELLED
         elif job.run_id:
-            await record_run_failed(db, job.run_id, code, provider_called=provider_reached(code, used=bool(usage)), error=error)
+            await record_run_failed(db, job.run_id, code, provider_called=True if usage else provider_called, error=error)
         writes: dict[str, int] = {}
         if notify and code != CANCELLED:
             if job.run_id:
@@ -573,7 +574,8 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             code = safe_code(exc.code, 'AI_ERROR')
         else:
             code = error_code(exc, 'TOOL_ERROR' if isinstance(exc, RuntimeError) else 'AI_ERROR')
-        await _failure(job_id, code, usage=tuple(service.usage.records()) if service else (), progress=progress, error=exc)
+        await _failure(job_id, code, usage=tuple(service.usage.records()) if service else (), progress=progress, error=exc,
+                       provider_called=bool(service and service.last_provider_called))
 
 
 async def _bounded_process(integration_id: str, job_id: str | None) -> None:

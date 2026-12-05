@@ -54,6 +54,7 @@ async def test_voice_transcript_is_owner_request_deduplicated_without_audio_hist
     class Model:
         models=(SimpleNamespace(model='test', enabled=True, privacy_classes={"personal"}, capabilities=frozenset({Capability.TOOL_CALLING})),)
         usage=SimpleNamespace(records=lambda:())
+        last_provider_called=True
         calls=0
         async def complete(self,*args,**kwargs):
             self.calls+=1
@@ -81,6 +82,7 @@ async def test_pdf_injection_has_no_writes_and_followup_text_can_create(setup,mo
     class Model:
         models=(SimpleNamespace(model='test', enabled=True, privacy_classes={"personal"}, capabilities=frozenset({Capability.DOCUMENTS,Capability.TOOL_CALLING})),)
         usage=SimpleNamespace(records=lambda:())
+        last_provider_called=True
         calls=0
         async def complete(self,run_id,request,messages,**kwargs):
             self.calls+=1
@@ -156,6 +158,7 @@ async def test_selected_text_model_refuses_media_before_download(setup,monkeypat
     class NoCall:
         models=(SimpleNamespace(model='test',enabled=True,privacy_classes={'personal'},capabilities=frozenset()),SimpleNamespace(model='vision',enabled=True,privacy_classes={'personal'},capabilities=frozenset({Capability.IMAGES})))
         usage=SimpleNamespace(records=lambda:())
+        last_provider_called=False  # the media check refuses before any model request
         async def complete(self,*a,**kw):raise AssertionError('No model request expected')
     monkeypatch.setattr(ai_api,'_service',lambda *a,**kw:NoCall())
     async def no_download(*a,**kw):raise AssertionError('No file bytes expected')

@@ -72,6 +72,8 @@ class ExecutionResult:
 class AIExecutionService:
     def __init__(self, models: list[ModelSpec], adapters: Mapping[ProviderKind, Adapter], *, monthly_remaining: Decimal = Decimal("100.00"), usage: UsageTracker | None = None):
         self.budget: ProviderBudget | None = None
+        # Whether the latest complete() or stream_sse() call handed its request to the adapter.
+        self.last_provider_called = False
         self.before_provider: Callable[[tuple[ChatMessage, ...]], Awaitable[None]] | None = None
         self.models = tuple(models)
         self.adapters = dict(adapters)
@@ -101,6 +103,7 @@ class AIExecutionService:
                 raise
 
     async def complete(self, run_id: UUID, request: RoutingRequest, messages: tuple[ChatMessage, ...], *, max_tokens: int = 1024, tools: tuple[Mapping[str, object], ...] = (), cancel: asyncio.Event | None = None, on_text: Callable[[str], Awaitable[None]] | None = None, web_search: bool = False) -> ExecutionResult:
+        self.last_provider_called = False
         decision = self.select(request)
         if web_search:
             search_fee = {
@@ -123,11 +126,14 @@ class AIExecutionService:
         reserved = await self.budget.reserve(replace(provider_request, stream=bool(streaming), include_stream_usage=bool(streaming)), model, request.request_budget) if self.budget else Decimal(0)
         await self._check_before_send(messages, reserved)
         try:
+            self.last_provider_called = True
             if streaming:
                 response = await streaming(provider_request, on_text)
             else:
                 response = await adapter.complete(provider_request)
         except SensitiveDataBlocked:
+            # Adapters check egress before any HTTP request.
+            self.last_provider_called = False
             if self.budget:
                 await self.budget.settle(reserved, Decimal(0))
             raise
@@ -142,6 +148,7 @@ class AIExecutionService:
         async def cancelled() -> bool:
             return bool(cancel and cancel.is_set()) or bool(cancel_check and await cancel_check())
 
+        self.last_provider_called = False
         try:
             decision = self.select(request)
             adapter = self.adapters.get(decision.provider)
@@ -157,12 +164,14 @@ class AIExecutionService:
             reserved = await self.budget.reserve(provider_request, model, request.request_budget) if self.budget else Decimal(0)
             await self._check_before_send(messages, reserved)
             try:
+                self.last_provider_called = True
                 async for chunk in adapter.stream(provider_request):
                     if await cancelled():
                         raise RunCancelled("run cancelled")
                     text.append(chunk)
                     yield self._event("ai.text.delta", {"run_id": str(run_id), "text": chunk})
             except SensitiveDataBlocked:
+                self.last_provider_called = False
                 if self.budget:
                     await self.budget.settle(reserved, Decimal(0))
                 raise

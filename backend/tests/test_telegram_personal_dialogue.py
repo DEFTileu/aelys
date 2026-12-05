@@ -69,6 +69,7 @@ class Service:
     gate = None
     started = None
     usage = SimpleNamespace(records=lambda: ())
+    last_provider_called = True  # every fake complete() stands for a provider round trip
     async def complete(self, run_id, request, messages, **kwargs):
         self.requests.append((messages, kwargs))
         if self.started:
@@ -712,6 +713,8 @@ async def test_blocked_turn_keeps_failed_event_and_trace_link(setup, monkeypatch
     await provider(sessions, integration_id)
 
     class EgressService(Service):
+        last_provider_called = False  # the egress check runs before any HTTP request
+
         async def complete(self, run_id, request, messages, **kwargs):
             ensure_safe_request(ProviderRequest('test', messages))
             return await super().complete(run_id, request, messages, **kwargs)
