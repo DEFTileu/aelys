@@ -541,7 +541,7 @@ async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, mon
     from app.ai.egress import ensure_safe_request
     from app.ai.models import ProviderRequest
     from app.core.models import AIRunEvent
-    _client, sessions, fake, integration_id, calls, _ = await configured(setup, monkeypatch)
+    client, sessions, fake, integration_id, calls, _ = await configured(setup, monkeypatch)
 
     class EgressService:
         async def complete(self, run_id, routing, messages, **kwargs):
@@ -566,3 +566,8 @@ async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, mon
         ('ai.run.failed', {'code': 'SENSITIVE_DATA_BLOCKED', 'provider_called': False,
                            'sensitive_categories': ['phone'], 'sensitive_sources': ['quoted_message']}),
     ]
+    card = await delivered_card(client, button['url'], token=TOKEN, user_id=OWNER)
+    assert (card['outcome'], card['provider_called'], card['question'], card['quote'], card['answer']) == (
+        'blocked', False, 'кто это', None, None)
+    assert card['error']['sensitive_sources'] == ['quoted_message'] and card['chat_title'] == 'Customer'
+    assert '555' not in str(card)

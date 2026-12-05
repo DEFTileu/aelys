@@ -1,10 +1,14 @@
-"""Resolve owner-only cards from the exact origin of a delivered Telegram answer."""
+"""Resolve owner-only cards from the exact Telegram origin of a run.
+
+A delivered answer certifies its question and answer. A run that ended without
+a delivered answer still resolves to its live source message, with no answer.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime
 
 from app.core.models import AIConversation, AIMessage, AIRun
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -24,10 +28,13 @@ from .telegram_models import (
 @dataclass(frozen=True)
 class DeliveredAnswer:
     question: str
-    answer: str
+    answer: str | None
     asked_at: datetime | None
     quote: str | None = None
     search_urls: tuple[str, ...] | None = None
+    chat_title: str | None = None
+    # Only a handoff note written for the owner; never present on a reply.
+    outcome_note: str | None = None
 
 
 async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIRun,
@@ -50,15 +57,17 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
     if chat.title == "Telegram group":
         question = TelegramGroupMessage
         answer = aliased(TelegramGroupMessage)
+        # An edit clears the question's run, so an edited question resolves to nothing.
         row = (await db.execute(select(question, answer).join(
             TelegramGroup, TelegramGroup.id == question.group_id,
-        ).join(answer, (answer.group_id == question.group_id) & (answer.reply_to_id == question.message_id)
-               & (answer.thread_id == question.thread_id)).where(
+        ).outerjoin(answer, (answer.group_id == question.group_id) & (answer.reply_to_id == question.message_id)
+                    & (answer.thread_id == question.thread_id) & (answer.run_id == run.id)
+                    & (answer.reply_state == "none") & (question.reply_state == "sent")).where(
             TelegramGroup.integration_id == item.id, TelegramGroup.conversation_id == run.conversation_id,
-            question.run_id == run.id, question.reply_state == "sent", answer.run_id == run.id,
-            answer.reply_state == "none",
+            # The bot's own reply row shares the run but never awaits a reply itself.
+            question.run_id == run.id, question.reply_state != "none",
         ))).one_or_none()
-        return DeliveredAnswer(row[0].body, row[1].body, row[0].sent_at) if row else None
+        return DeliveredAnswer(row[0].body, row[1].body if row[1] else None, row[0].sent_at) if row else None
 
     source = TelegramBusinessMessage
     connection = TelegramBusinessConnection
@@ -72,27 +81,41 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
         pair = (await db.execute(scope.add_columns(command, connection).join(command, command.source_message_id == source.id)
             .where(command.run_id == run.id, command.owner_id == item.owner_id, command.integration_id == item.id,
                    command.business_connection_id == source.business_connection_id, command.chat_id == source.chat_id,
-                   command.telegram_message_id == source.telegram_message_id, source.direction == "outbound",
-                   source.sender_id == item.owner_telegram_id, source.version == command.source_version + 1,
-                   command.state == "sent", command.kind.in_(("ask", "search")), command.deleted_at.is_(None)))).one_or_none()
-        if pair:
-            message, job, binding = pair
-            if binding.rights.get("can_reply") is True and job.answer and await valid_refs(db, item, job, job.knowledge_refs):
+                   command.telegram_message_id == source.telegram_message_id,
+                   source.sender_id == item.owner_telegram_id, command.kind.in_(("ask", "search")),
+                   command.deleted_at.is_(None),
+                   # A published answer edits the source once; an unpublished command's source is unchanged.
+                   or_(and_(command.state == "sent", source.direction == "outbound",
+                            source.version == command.source_version + 1),
+                       and_(command.state != "sent", source.direction == "owner",
+                            source.version == command.source_version))))).one_or_none()
+        if pair and pair[2].rights.get("can_reply") is True:
+            message, job, _ = pair
+            if job.state != "sent":
+                return DeliveredAnswer(job.query, None, message.sent_at, job.quote, chat_title=message.chat_title or None)
+            if job.answer and await valid_refs(db, item, job, job.knowledge_refs):
                 urls = None
                 if job.kind == "search":
                     count = run.tool_scope_json.get("search_source_count")
                     urls = tuple(job.answer.rsplit("\n\n", count)[1:]) if type(count) is int and 0 < count <= 2 else ()
-                return DeliveredAnswer(job.query, job.answer, message.sent_at, job.quote, urls)
+                return DeliveredAnswer(job.query, job.answer, message.sent_at, job.quote, urls,
+                                       chat_title=message.chat_title or None)
     elif chat.title == "TelegramBusiness":
-        sent = (await db.execute(scope.add_columns(connection).where(
-            source.draft_run_id == run.id, source.draft_status == "sent", source.reply_message_id.is_not(None),
-            source.direction == "inbound", source.sender_id == source.chat_id,
+        # Edits, deletions and owner-edited sends clear draft_run_id, so they resolve to nothing.
+        linked = (await db.execute(scope.add_columns(connection).where(
+            source.draft_run_id == run.id, source.direction == "inbound", source.sender_id == source.chat_id,
         ))).one_or_none()
-        if sent and sent[1].rights.get("can_reply") is True:
-            message = sent[0]
+        if not linked or linked[1].rights.get("can_reply") is not True:
+            return None
+        message = linked[0]
+        title = message.chat_title or None
+        if message.draft_status != "sent":
+            note = message.owner_note if message.draft_status == "handoff" else None
+            return DeliveredAnswer(message.text, None, message.sent_at, chat_title=title, outcome_note=note)
+        if message.reply_message_id is not None:
             answer_text = message.draft_text or (
                 f"Стикер {message.draft_sticker_emoji or ''}".strip() if message.draft_sticker else ""
             )
             if answer_text:
-                return DeliveredAnswer(message.text, answer_text, message.sent_at)
+                return DeliveredAnswer(message.text, answer_text, message.sent_at, chat_title=title)
     return None

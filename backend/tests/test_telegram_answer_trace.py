@@ -15,6 +15,7 @@ from app.core.models import AIConversation, AIMessage, AIRun, AIRunEvent, User
 from app.integrations.telegram_models import TelegramIntegration, TelegramPersonalJob
 from app.main import app
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 API = "/api/v1/telegram/answer-trace"
@@ -131,7 +132,11 @@ async def test_projects_steps_sources_and_final_history_count(trace_db):
     assert response.headers["x-frame-options"] == "DENY"
     payload = response.json()
     assert set(payload) == {"usage", "run_id", "duration_ms", "model", "steps", "sources", "history_message_count", "memory_facts",
-                            "question", "quote", "answer", "asked_at"}
+                            "question", "quote", "answer", "asked_at", "status", "channel", "provider", "provider_called",
+                            "outcome", "chat_title", "outcome_note", "error"}
+    assert (payload["status"], payload["channel"], payload["provider"], payload["outcome"]) == (
+        "completed", "Telegram", "claude", "completed")
+    assert payload["provider_called"] is payload["error"] is payload["chat_title"] is payload["outcome_note"] is None
     assert (payload["question"], payload["quote"], payload["answer"]) == (QUESTION, "Прошлый ответ", None)
     assert payload["asked_at"].startswith(AT.strftime("%Y-%m-%dT%H:%M"))
     assert payload["run_id"] == run.id
@@ -194,7 +199,7 @@ async def test_accepts_expiry_boundary_and_returns_null_for_legacy_history(trace
     assert response.json()["history_message_count"] is None
 
 
-async def test_only_authenticated_integration_completed_personal_jobs_are_visible(trace_db):
+async def test_owner_opens_any_own_run_but_only_certified_runs_reveal_text(trace_db):
     client, sessions, run, integration = trace_db
     async with sessions.begin() as session:
         other = await owner(session, OWNER + 1, OTHER_TOKEN)
@@ -209,11 +214,20 @@ async def test_only_authenticated_integration_completed_personal_jobs_are_visibl
     missing = await client.get(f"{API}/{uuid4()}", headers=headers())
     assert missing.status_code == 404
     assert missing.headers["cache-control"] == "no-store"
-    for run_id in (foreign.id, web.id, business.id, running.id, "invalid-run-id"):
+    for run_id in (foreign.id, "invalid-run-id"):
         response = await client.get(f"{API}/{run_id}", headers=headers())
         assert response.status_code == 404
         assert response.headers["cache-control"] == "no-store"
         assert response.json() == missing.json()
+    for uncertified in (web, business):
+        response = await client.get(f"{API}/{uncertified.id}", headers=headers())
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        body = response.json()
+        assert body["question"] is body["answer"] is body["quote"] is None and body["memory_facts"] == []
+        assert (body["status"], body["model"], body["provider"]) == ("completed", "auto", "claude")
+        assert PRIVATE not in response.text
+    body = (await client.get(f"{API}/{running.id}", headers=headers())).json()
+    assert (body["status"], body["outcome"], body["question"], body["answer"]) == ("running", "running", QUESTION, None)
     async with sessions.begin() as session:
         row = await session.get(TelegramIntegration, integration.id)
         row.enabled = False
@@ -371,7 +385,7 @@ async def delivered_card(client, url, *, token, user_id, status=200):
     return response.json()
 
 
-@pytest.mark.parametrize("change", ["recipient", "bot", "missing-project", "revoked-scope", "failed"])
+@pytest.mark.parametrize("change", ["recipient", "bot", "missing-project", "revoked-scope", "deleted-job"])
 async def test_personal_card_rechecks_saved_binding_project_and_grants(trace_db, change):
     client, sessions, run, integration = trace_db
     async with sessions.begin() as db:
@@ -392,8 +406,37 @@ async def test_personal_card_rechecks_saved_binding_project_and_grants(trace_db,
             saved.tool_scope_json = {"scopes": ["tasks.read"]}
             chat.tool_scope_json = {"scopes": []}
         else:
-            saved.status = "failed"
+            job.deleted_at = AT
+        saved.status = "failed"
     assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404
+
+
+async def test_failed_personal_run_shows_allowlisted_error_and_withholds_sensitive_text(trace_db):
+    client, sessions, run, _ = trace_db
+    async with sessions.begin() as session:
+        saved = await session.get(AIRun, run.id)
+        saved.status = "failed"
+        job = await session.scalar(select(TelegramPersonalJob).where(TelegramPersonalJob.run_id == run.id))
+        job.state, job.text = "failed", "мой номер +7 (701) 555-12-34"
+        session.add_all([
+            event(run, 1, "ai.run.started", {"model": "actual-model", "history_message_count": 3}),
+            event(run, 2, "ai.run.failed", {
+                "code": "SENSITIVE_DATA_BLOCKED", "message": PRIVATE, "provider_called": False, "secret": PRIVATE,
+                "sensitive_categories": ["phone", PRIVATE, 7], "sensitive_sources": ["prompt", "raw +77015551234"],
+            }),
+        ])
+    response = await client.get(f"{API}/{run.id}", headers=headers())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["outcome"], body["provider_called"], body["model"]) == (
+        "failed", "blocked", False, "actual-model")
+    assert body["error"]["code"] == "SENSITIVE_DATA_BLOCKED" and "чувствительные данные" in body["error"]["message"]
+    assert (body["error"]["sensitive_categories"], body["error"]["sensitive_sources"]) == (["phone"], ["prompt"])
+    assert body["question"] is None and body["quote"] == "Прошлый ответ" and body["answer"] is None
+    assert PRIVATE not in response.text and "555" not in response.text and "7701" not in response.text
+    journal, = [item for item in (await client.get(f"{API}/sessions", headers=headers())).json()["items"]
+                if item["run_id"] == run.id]
+    assert (journal["status"], journal["error_code"], journal["provider_called"]) == ("failed", "SENSITIVE_DATA_BLOCKED", False)
 
 
 async def test_session_journal_pages_and_authentication(trace_db):
@@ -449,6 +492,13 @@ async def test_certified_app_pair_requires_live_conversation_grants(trace_db):
     assert PRIVATE not in response.text
     async with sessions.begin() as session:
         (await session.get(AIConversation, chat.id)).tool_scope_json = {"scopes": []}
+    # Revoked grants uncertify the pair: metadata stays, text does not.
+    response = await client.get(f"{API}/{run.id}", headers=headers())
+    assert response.status_code == 200
+    assert (response.json()["question"], response.json()["answer"]) == (None, None)
+    assert "Certified reply" not in response.text and "User question" not in response.text
+    async with sessions.begin() as session:
+        (await session.get(AIConversation, chat.id)).deleted_at = AT
     assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404
 
 
@@ -469,4 +519,8 @@ async def test_journal_reservations_and_deleted_project(trace_db):
     assert entry["budget_kind"] == "reserved_estimate"
     assert entry["input_tokens"] is entry["output_tokens"] is None
     assert PRIVATE not in response.text and run.id not in response.text
-    assert (await client.get(f"{API}/{job.id}", headers=headers())).status_code == 404
+    assert entry["error_code"] is None and entry["provider_called"] is None
+    card = await client.get(f"{API}/{job.id}", headers=headers())
+    assert card.status_code == 200 and PRIVATE not in card.text
+    assert (card.json()["channel"], card.json()["outcome"], card.json()["question"]) == ("Automation", "unknown", None)
+    assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404

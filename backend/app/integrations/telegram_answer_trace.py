@@ -1,4 +1,8 @@
-"""Read-only, owner-authenticated provenance for Telegram provider answers."""
+"""Read-only, owner-authenticated inspector for every owned AI run.
+
+Only a certified origin reveals question and answer text. Any other run still
+shows metadata, steps, usage and allowlisted error diagnostics.
+"""
 from __future__ import annotations
 
 import hmac
@@ -15,6 +19,11 @@ from uuid import UUID
 from app.ai.chat_history import HISTORY_TOOL, MAX_HISTORY_MESSAGES, history_event_query
 from app.ai.chat_history_tools import recallable_message_ids
 from app.ai.crypto import decrypt_secret
+from app.ai.egress import (
+    SENSITIVE_CATEGORIES,
+    SENSITIVE_SOURCES,
+    classify_sensitive_payload,
+)
 from app.ai.memory import active_memory_versions
 from app.ai.memory_models import OwnerMemoryFact
 from app.ai.providers import _safe_source_url
@@ -27,9 +36,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select, tuple_
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .telegram_command_errors import describe, safe_code
 from .telegram_models import TelegramGuestJob, TelegramIntegration, TelegramPersonalJob
 from .telegram_personal import TELEGRAM_DEFAULT_SOURCES, authorize
 from .telegram_run_journal import (
@@ -53,7 +63,9 @@ MAX_STEP_SOURCES = 10
 MAX_MEMORY_REFS = 200
 MAX_QUESTION = 4000
 MAX_ANSWER = 20000
-EVENT_TYPES = ("ai.run.started", "ai.run.completed", "ai.tool.requested", "ai.tool.result")
+EVENT_TYPES = ("ai.run.started", "ai.run.completed", "ai.run.failed", "ai.tool.requested", "ai.tool.result")
+COMPLETED_OUTCOMES = frozenset({"reply", "no_reply", "handoff", "completed"})
+Outcome = Literal["reply", "no_reply", "handoff", "completed", "failed", "blocked", "cancelled", "running", "unknown", "edited"]
 
 
 class _TraceRoute(APIRoute):
@@ -100,6 +112,13 @@ class TraceMemoryFact(BaseModel):
     version: int
 
 
+class TraceError(BaseModel):
+    code: str
+    message: str
+    sensitive_categories: list[str] = Field(default_factory=list)
+    sensitive_sources: list[str] = Field(default_factory=list)
+
+
 class AnswerTraceOut(BaseModel):
     usage: RunSummary
     run_id: UUID
@@ -114,6 +133,15 @@ class AnswerTraceOut(BaseModel):
     quote: str | None = Field(default=None, max_length=MAX_QUESTION)
     answer: str | None = Field(default=None, max_length=MAX_ANSWER)
     asked_at: datetime | None = None
+    status: str
+    channel: str
+    provider: str
+    provider_called: bool | None = None
+    outcome: Outcome | None = None
+    chat_title: str | None = Field(default=None, max_length=200)
+    # A handoff note the model wrote for the owner; never a reply's private text.
+    outcome_note: str | None = Field(default=None, max_length=2000)
+    error: TraceError | None = None
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
@@ -281,6 +309,23 @@ def _project_step(steps: dict[str, TraceStep], event: AIRunEvent) -> None:
                     step.label = f"{step.label} · сообщений: {count}"
 
 
+def _trace_error(payload: dict[str, Any]) -> TraceError:
+    code = safe_code(payload.get("code"), "AI_ERROR")
+
+    def allowed(key: str, values: frozenset[str]) -> list[str]:
+        raw = payload.get(key)
+        return sorted({value for value in raw if isinstance(value, str) and value in values}) if isinstance(raw, list) else []
+
+    return TraceError(code=code, message=describe(code),
+                      sensitive_categories=allowed("sensitive_categories", SENSITIVE_CATEGORIES),
+                      sensitive_sources=allowed("sensitive_sources", SENSITIVE_SOURCES))
+
+
+def _withheld(text: str | None) -> str | None:
+    """Without a delivered answer, show only text that the egress check would have let out."""
+    return text if text and not classify_sensitive_payload(text) else None
+
+
 def _duration(run: AIRun) -> int | None:
     return (
         max(0, (utc(run.completed_at) - utc(run.started_at)) // _MILLISECOND)
@@ -301,12 +346,17 @@ async def sessions(
         if not boundary:
             raise _error(404, "NOT_FOUND", "Session cursor not found")
         query = query.where(tuple_(AIRun.created_at, AIRun.id) < (boundary[0].created_at, boundary[0].id))
-    started_model = select(AIRunEvent.payload["model"].as_string()).where(
-        AIRunEvent.run_id == AIRun.id, AIRunEvent.event_type == "ai.run.started",
-    ).order_by(AIRunEvent.sequence.desc()).limit(1).scalar_subquery()
-    page = query.add_columns(started_model).order_by(AIRun.created_at.desc(), AIRun.id.desc()).limit(limit + 1)
+    def latest(value: Any, *kinds: str) -> Any:
+        return select(value).where(AIRunEvent.run_id == AIRun.id, AIRunEvent.event_type.in_(kinds)).order_by(
+            AIRunEvent.sequence.desc()).limit(1).scalar_subquery()
+
+    page = query.add_columns(
+        latest(AIRunEvent.payload["model"].as_string(), "ai.run.started"),
+        latest(AIRunEvent.payload["code"].as_string(), "ai.run.failed"),
+        latest(AIRunEvent.payload["provider_called"].as_boolean(), "ai.run.failed", "ai.run.completed"),
+    ).order_by(AIRun.created_at.desc(), AIRun.id.desc()).limit(limit + 1)
     rows = (await db.execute(page)).all()
-    items = [summarize(run, chat, model) for run, chat, model in rows[:limit]]
+    items = [summarize(*row) for row in rows[:limit]]
     return RunPage(items=items, next_cursor=items[-1].run_id if len(rows) > limit else None)
 
 
@@ -338,39 +388,33 @@ async def answer_trace(
         raise _error(404, "NOT_FOUND", "Answer trace not found") from None
 
     missing = _error(404, "NOT_FOUND", "Answer trace not found")
-    pair = (await db.execute(journal_query(integration.owner_id).where(
-        AIRun.id == str(parsed_run_id), AIRun.status == "completed",
-    ))).one_or_none()
+    pair = (await db.execute(journal_query(integration.owner_id).where(AIRun.id == str(parsed_run_id)))).one_or_none()
     if not pair:
         raise missing
     run, chat = pair
-    asked, guest, delivered = None, None, None
-    if chat.deleted_at is None:
-        job = TelegramPersonalJob
-        asked = await db.scalar(select(job).where(
-            job.run_id == run.id, job.conversation_id == chat.id,
-            job.owner_id == integration.owner_id, job.integration_id == integration.id,
-            job.state == "done", job.deleted_at.is_(None),
-            or_(and_(job.recipient_telegram_id.is_(None), job.recipient_bot_id.is_(None)),
-                and_(job.recipient_telegram_id == integration.owner_telegram_id, job.recipient_bot_id == integration.bot_id)),
-        ).limit(1))
-        if asked:
-            required = set(run.tool_scope_json.get("scopes", [])) & (TELEGRAM_DEFAULT_SOURCES | {"knowledge.read"})
-            if not required <= set(chat.tool_scope_json.get("scopes", [])):
-                raise missing
-        else:
-            guest_job = TelegramGuestJob
-            guest = await db.scalar(select(guest_job).where(
-                guest_job.run_id == run.id, guest_job.conversation_id == chat.id,
-                guest_job.owner_id == integration.owner_id, guest_job.integration_id == integration.id,
-                guest_job.caller_telegram_id == integration.owner_telegram_id,
-                guest_job.state == "done", guest_job.deleted_at.is_(None),
-            ).limit(1))
-    if not asked and not guest:
+    delivered = None
+    # A run bound to a Telegram job opens only through that job's live, current binding.
+    asked = await db.scalar(select(TelegramPersonalJob).where(TelegramPersonalJob.run_id == run.id).limit(1))
+    guest = None if asked else await db.scalar(select(TelegramGuestJob).where(TelegramGuestJob.run_id == run.id).limit(1))
+    if asked:
+        recipient = (asked.recipient_telegram_id, asked.recipient_bot_id)
+        required = set(run.tool_scope_json.get("scopes", [])) & (TELEGRAM_DEFAULT_SOURCES | {"knowledge.read"})
+        if (chat.deleted_at is not None or asked.conversation_id != chat.id or asked.owner_id != integration.owner_id
+                or asked.integration_id != integration.id or asked.deleted_at is not None
+                or recipient not in {(None, None), (integration.owner_telegram_id, integration.bot_id)}
+                or not required <= set(chat.tool_scope_json.get("scopes", []))):
+            raise missing
+    elif guest:
+        if (chat.deleted_at is not None or guest.conversation_id != chat.id or guest.owner_id != integration.owner_id
+                or guest.integration_id != integration.id or guest.deleted_at is not None
+                or guest.caller_telegram_id != integration.owner_telegram_id):
+            raise missing
+    else:
         delivered = await delivered_origin(db, integration, run, chat)
-        if not delivered:
+        if not delivered and chat.deleted_at is None:
             delivered = await _app_origin(db, run, chat)
-        if not delivered:
+        # Telegram ledgers and deleted chats have nothing to inspect without their live source.
+        if not delivered and chat.deleted_at is not None:
             raise missing
 
     events = await db.stream_scalars(select(AIRunEvent).where(
@@ -378,11 +422,14 @@ async def answer_trace(
     ).order_by(AIRunEvent.sequence).execution_options(yield_per=100))
     model = run.model
     started_count = completed_count = None
-    reply_id = None
+    reply_id = completed_outcome = provider_called = None
+    failure: TraceError | None = None
     steps: dict[str, TraceStep] = {}
     async for event in events:
         if not isinstance(event.payload, dict):
             continue
+        if event.event_type in {"ai.run.failed", "ai.run.completed"} and isinstance(event.payload.get("provider_called"), bool):
+            provider_called = event.payload["provider_called"]
         count = event.payload.get("history_message_count")
         valid_count = count if type(count) is int and count >= 0 else None
         if event.event_type == "ai.run.started":
@@ -395,6 +442,10 @@ async def answer_trace(
             message_id = event.payload.get("reply_message_id")
             if isinstance(message_id, str) and 0 < len(message_id) <= 36:
                 reply_id = message_id
+            if event.payload.get("outcome") in COMPLETED_OUTCOMES:
+                completed_outcome = event.payload["outcome"]
+        elif event.event_type == "ai.run.failed":
+            failure = _trace_error(event.payload)
         else:
             _project_step(steps, event)
 
@@ -407,20 +458,45 @@ async def answer_trace(
     for step in steps.values():
         for source in step.sources:
             sources.setdefault(source.url, source)
-    question: str | None
-    answer: str | None
+    question: str | None = None
+    quote: str | None = None
+    answer: str | None = None
+    asked_at: datetime | None = None
+    origin = asked or guest
     if delivered:
         question, quote, answer, asked_at = delivered.question, delivered.quote, delivered.answer, delivered.asked_at
-    else:
+    elif origin:
         question = asked.text if asked else guest.prompt_text if guest else None
         quote = asked.quote if asked else guest.quote if guest else None
-        origin = asked or guest
-        asked_at = (origin.started_at or run.started_at) if origin else None
+        asked_at = origin.started_at or run.started_at
         answer = await db.scalar(select(AIMessage.content).where(
             AIMessage.id == reply_id, AIMessage.conversation_id == run.conversation_id, AIMessage.role == "assistant",
         )) if reply_id else None
+    if not answer:
+        question, quote = _withheld(question), _withheld(quote)
+    note = _withheld(delivered.outcome_note) if delivered else None
+    summary = summarize(run, chat, model, failure.code if failure else None, provider_called)
+    status = safe_label(run.status)
+    outcome: Outcome
+    if status == "running":
+        outcome = "running"
+    elif status == "cancelled":
+        outcome = "cancelled"
+    elif failure:
+        outcome = "blocked" if failure.code == "SENSITIVE_DATA_BLOCKED" else "failed"
+    elif status == "failed":
+        outcome = "failed"
+    elif completed_outcome:
+        outcome = completed_outcome
+    elif status == "completed":
+        outcome = "reply" if answer else "completed"
+    else:
+        outcome = "unknown"
     return AnswerTraceOut(
-        usage=summarize(run, chat, model),
+        usage=summary, status=status, channel=summary.channel, provider=summary.provider,
+        provider_called=summary.provider_called, outcome=outcome, error=failure,
+        chat_title=delivered.chat_title[:200] if delivered and delivered.chat_title else None,
+        outcome_note=note[:2000] if note else None,
         question=question[:MAX_QUESTION] if question else None,
         quote=quote[:MAX_QUESTION] if quote else None,
         answer=answer[:MAX_ANSWER] if isinstance(answer, str) and answer else None,
@@ -428,7 +504,7 @@ async def answer_trace(
         run_id=parsed_run_id, duration_ms=_duration(run), model=safe_label(model),
         steps=list(steps.values()), sources=list(sources.values()),
         history_message_count=completed_count if completed_count is not None else started_count,
-        memory_facts=[] if delivered else await _memory_facts(db, run, reply_id),
+        memory_facts=await _memory_facts(db, run, reply_id) if origin else [],
     )
 
 

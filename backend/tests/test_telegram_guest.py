@@ -785,3 +785,45 @@ async def test_guest_respects_selected_model_tool_capabilities(setup, monkeypatc
             assert options["tools"] == ()
             assert "No tools are available" in messages[0].content
             assert "web_search" not in messages[0].content
+
+
+async def test_failed_guest_run_keeps_its_trace_link_and_error(setup, monkeypatch):
+    from app.ai.errors import ProviderError
+    from app.core.models import AIRunEvent
+
+    client, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    async with sessions() as db:
+        (await db.get(TelegramIntegration, integration_id)).bot_username = "aelys_ibot"
+        await db.commit()
+
+    class FailingService(Service):
+        async def complete(self, *args, **kwargs):
+            raise ProviderError("opaque provider body", http_status=429)
+
+    monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: FailingService())
+    answers = []
+
+    async def telegram(request):
+        if request.url.path.endswith("/answerGuestQuery"):
+            answers.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": True if request.url.path.endswith("/editMessageText") else {"inline_message_id": "g-fail"}})
+
+    fake.updates = [guest_update(41, "@aelys_ibot проверь погоду", query_id="gq-fail")]
+    await service.poll_once(integration_id, timeout=0)
+    with monkeypatch.context() as mock:
+        mock.setattr(service, "TelegramClient", lambda token: TelegramClient(token, httpx.MockTransport(telegram)))
+        await _finish_guest(integration_id)
+    async with sessions() as db:
+        job = (await db.scalars(select(TelegramGuestJob))).one()
+        failed = await db.scalar(select(AIRunEvent).where(AIRunEvent.run_id == job.run_id, AIRunEvent.event_type == "ai.run.failed"))
+    assert (job.state, job.error_code) == ("failed", "PROVIDER_RATE_LIMITED")
+    assert failed.payload == {"code": "PROVIDER_RATE_LIMITED", "provider_called": True}
+    delivered = json.dumps(answers, ensure_ascii=False)
+    assert TRACE_LABEL in delivered and f"startapp=run__{job.run_id}" in delivered
+    body = (await client.get(f"/api/v1/telegram/answer-trace/{job.run_id}",
+                             headers=headers(signed(token=TOKEN, user_id=OWNER)))).json()
+    assert (body["status"], body["outcome"], body["channel"], body["provider_called"]) == (
+        "failed", "failed", "Telegram Guest", True)
+    assert body["error"]["code"] == "PROVIDER_RATE_LIMITED" and body["answer"] is None
+    assert "opaque provider body" not in json.dumps(body, ensure_ascii=False)

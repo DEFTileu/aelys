@@ -91,6 +91,10 @@ def error_code(exc: Exception, fallback: str = "COMMAND_FAILED") -> str:
     return safe_code(candidate, fallback)
 
 
+def describe(code: str) -> str:
+    return _NOTICES[safe_code(code)]
+
+
 def notice(code: str, command_id: str | None = None) -> str:
     code = safe_code(code)
     reference = f"\nКоманда: {command_id}" if command_id else ""

@@ -13,6 +13,8 @@ from app.domains.recurrence import utc
 from pydantic import BaseModel, field_serializer
 from sqlalchemy import Select, select
 
+from .telegram_command_errors import safe_code
+
 CHANNELS = {
     "Telegram assistant": "Telegram",
     "Telegram guest": "Telegram Guest",
@@ -35,6 +37,8 @@ class RunSummary(BaseModel):
     output_tokens: int | None
     budget_amount: Decimal | None
     budget_kind: Literal["reserved_estimate", "budget_accounting"] | None
+    error_code: str | None = None
+    provider_called: bool | None = None
 
     @field_serializer("budget_amount", when_used="json-unless-none")
     def decimal_string(self, value: Decimal) -> str:
@@ -63,7 +67,8 @@ def safe_label(value: str) -> str:
     return value
 
 
-def summarize(run: AIRun, chat: AIConversation, started_model: object) -> RunSummary:
+def summarize(run: AIRun, chat: AIConversation, started_model: object, error_code: object = None,
+              provider_called: object = None) -> RunSummary:
     counts = run.token_counts if isinstance(run.token_counts, dict) else {}
 
     def count(key: str) -> int | None:
@@ -80,6 +85,11 @@ def summarize(run: AIRun, chat: AIConversation, started_model: object) -> RunSum
     if (chat.tool_scope_json or {}).get("origin") == "automation":
         channel = "Automation"
     model = started_model if isinstance(started_model, str) and started_model else run.model
+    if not isinstance(provider_called, bool):
+        # Recorded usage proves a provider response even for runs older than this field.
+        provider_called = True if incoming is not None or outgoing is not None else None
     return RunSummary(run_id=run.id, conversation_id=chat.id, channel=channel, status=safe_label(run.status),
                       created_at=utc(run.created_at), provider=safe_label(run.provider), model=safe_label(model),
-                      input_tokens=incoming, output_tokens=outgoing, budget_amount=amount, budget_kind=budget_kind)
+                      input_tokens=incoming, output_tokens=outgoing, budget_amount=amount, budget_kind=budget_kind,
+                      error_code=safe_code(error_code, "AI_ERROR") if isinstance(error_code, str) else None,
+                      provider_called=provider_called)

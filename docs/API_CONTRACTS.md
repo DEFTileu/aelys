@@ -923,45 +923,69 @@ GET /api/v1/changes   (owner app session; Accept: text/event-stream)
   allow-list includes `changes.hint`.
 
 
-### Telegram answer trace (2026-11-18)
+### Telegram answer trace (2026-11-18, расширено 2026-12-05)
 
-`GET /api/v1/telegram/answer-trace/{run_id}` is a read-only Mini App endpoint,
-separate from device/native bearer authentication. It accepts only
-`Authorization: tma <Telegram.WebApp.initData>` and returns `Cache-Control:
-no-store`. The bot-token HMAC, auth_date (maximum age 3600 seconds, owner-approved),
-Telegram owner identity, and personal job/run ownership are checked server-side.
-The run ID is not a capability. An inaccessible run and a missing run both return
-404. Native API_ALLOWLIST intentionally excludes this route.
+`GET /api/v1/telegram/answer-trace/{run_id}` — эндпоинт Mini App только для
+чтения, отдельный от аутентификации устройств. Он принимает только
+`Authorization: tma <Telegram.WebApp.initData>` и отвечает с `Cache-Control:
+no-store`. Сервер проверяет HMAC от токена бота, `auth_date` (не старше 3600
+секунд), Telegram-личность владельца и владение запуском. ID запуска не даёт
+доступа сам по себе. Чужой и несуществующий запуск дают одинаковый 404.
+Native `API_ALLOWLIST` этот маршрут намеренно не содержит.
 
-The response projects duration, model, bounded tool steps/query/status/source
-metadata, final sources, the number of history messages, and current versions of
-used memory facts. It also returns the owner's own question, the quoted message
-it replied to, when it was asked, and the saved reply of this run (Markdown,
-rendered as text by the page). Raw event payloads, model reasoning, system prompts, credentials,
-and private Business notes are excluded. Delivered Business replies require the
-current Telegram origin and binding. Legacy runs without context counters return
-an unknown count rather than an inferred value.
+Владелец открывает любой свой запуск в любом статусе: `completed`, `failed`,
+`cancelled`, `running`, `unknown`. Ответ 401: неверные, просроченные или чужие
+`initData`, отключённая интеграция. Ответ 404: чужой запуск, удалённый проект,
+личная задача с другим получателем или ботом, отозванные источники разговора,
+удалённый разговор без живого Telegram-источника, удалённое или изменённое
+Business-сообщение (правка сбрасывает `draft_run_id`), отключённое
+Business-подключение или отозванное право отвечать.
 
-`GET /api/v1/telegram/answer-trace/sessions` uses the same signed owner
-authentication. It returns `items` ordered by descending creation time and ID,
-plus an exclusive `next_cursor` for the next page. Pass the cursor as `cursor`
-and optionally set `limit` (1–50, default 20). Each row contains the conversation
-ID, channel label, status, creation time, provider, model, saved input/output
-token counts, and the decimal-string USD amount used for budget accounting.
-Older records may contain estimated token counts and retained reservations.
-Missing metrics are null. Conversation titles, source payloads, and message
-content are excluded from this projection.
+Ответ содержит длительность, модель, шаги инструментов, источники, число
+сообщений истории и текущие версии использованных фактов памяти. Поля запуска:
 
-Launching without a run ID opens the journal. Detail links reuse the projection
-under `usage`, and resolve Telegram messages through the delivery checks.
-Ordinary app chat requires a certified, unsourced prompt/reply pair and current
-conversation grants. Other runs remain available for accounting only.
+- `status`, `channel`, `provider` — безопасные метки запуска.
+- `provider_called` — дошёл ли запрос до провайдера: `true`, `false` (остановлен
+  локально) или `null` (неизвестно).
+- `outcome` — `reply`, `no_reply`, `handoff`, `completed`, `failed`, `blocked`,
+  `cancelled`, `running`, `unknown` или `edited`.
+- `chat_title` — название Telegram-чата источника, если оно есть.
+- `outcome_note` — только заметка владельцу при `handoff`; у `reply` её нет.
+- `error` — `code` из закрытого списка кодов, русский `message`,
+  `sensitive_categories` и `sensitive_sources` из закрытых перечислений
+  `app.ai.egress.SENSITIVE_CATEGORIES` и `SENSITIVE_SOURCES`.
 
-`/telegram/answer-trace` serves the public static Mini App shell and its local
-assets. A bot Main Mini App must point to its public HTTPS URL before live use.
-The outgoing personal answer receives `https://t.me/<bot_username>?startapp=run__<run_id>`;
-the saved AIMessage and subsequent model history do not receive this link.
-See [execution and acceptance plan](superpowers/plans/2026-11-18-answer-trace.md).
+Вопрос, цитата и ответ приходят только у подтверждённого источника: личная или
+гостевая задача, доставленный ответ Telegram (`TelegramAgentReply`, группа,
+Business, `/ask` и `/search`) или подтверждённая пара обычного чата приложения.
+Если ответ не доставлен, текст, который заблокировала бы проверка
+чувствительных данных, заменяется на `null`. Остальные запуски Web, приложения
+и автоматизаций возвращают `question` и `answer` равными `null`, но сохраняют
+метаданные, шаги, расход и диагностику ошибки. Сырые события, рассуждения
+модели, системные промпты, инструкции интеграции, `file_id`, ключи и найденные
+чувствительные значения в ответ не попадают.
+
+`GET /api/v1/telegram/answer-trace/sessions` использует ту же подпись владельца.
+Он возвращает `items` по убыванию времени создания и ID и исключающий
+`next_cursor`. Курсор передаётся в `cursor`, `limit` от 1 до 50 (по умолчанию
+20). Строка содержит ID разговора, канал, статус, время, провайдера, модель,
+сохранённые токены, сумму в USD строкой для учёта бюджета, `error_code` из
+последнего `ai.run.failed` (закрытый список кодов) и `provider_called`.
+Названия разговоров, исходные payload и текст сообщений сюда не входят.
+
+Запуски Telegram пишут события `ai.run.started` (`provider`, `model`,
+`history_message_count`), `ai.run.failed` (`code`, `provider_called`,
+`sensitive_categories`, `sensitive_sources`) и `ai.run.completed` (`outcome`,
+`provider_called`) только с этими полями. Business-автоответ создаёт запуск до
+вызова провайдера, поэтому запуск есть у каждого исхода, включая отказ до
+вызова и локальную передачу владельцу. Ответы и уведомления об ошибке, передаче
+владельцу и остановке во всех каналах несут ссылку или кнопку «Как я ответил».
+
+`/telegram/answer-trace` отдаёт публичную статическую оболочку Mini App и её
+локальные файлы. Основной Mini App бота должен указывать на её публичный HTTPS
+URL. Ссылка имеет вид `https://t.me/<bot_username>?startapp=run__<run_id>`;
+сохранённое AIMessage и последующая история модели её не получают.
+См. [план выполнения и приёмки](superpowers/plans/2026-11-18-answer-trace.md).
 ### AI chat voice (owner-requested Phase 4 slice)
 
 Authenticated, online-only calls using the owner's `voice` feature provider

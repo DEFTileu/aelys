@@ -10500,6 +10500,86 @@
               }
             ],
             "title": "Asked At"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "channel": {
+            "type": "string",
+            "title": "Channel"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "provider_called": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Called"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "reply",
+                  "no_reply",
+                  "handoff",
+                  "completed",
+                  "failed",
+                  "blocked",
+                  "cancelled",
+                  "running",
+                  "unknown",
+                  "edited"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "chat_title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Title"
+          },
+          "outcome_note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome Note"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TraceError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -10511,7 +10591,10 @@
           "steps",
           "sources",
           "history_message_count",
-          "memory_facts"
+          "memory_facts",
+          "status",
+          "channel",
+          "provider"
         ],
         "title": "AnswerTraceOut"
       },
@@ -16790,6 +16873,28 @@
               }
             ],
             "title": "Budget Kind"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "provider_called": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Called"
           }
         },
         "type": "object",
@@ -18347,6 +18452,38 @@
           "title"
         ],
         "title": "TomorrowTask"
+      },
+      "TraceError": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "sensitive_categories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sensitive Categories"
+          },
+          "sensitive_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sensitive Sources"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "TraceError"
       },
       "TraceMemoryFact": {
         "properties": {

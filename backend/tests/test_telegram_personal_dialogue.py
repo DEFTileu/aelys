@@ -26,6 +26,7 @@ from app.integrations.telegram_models import (
     TelegramUpdateReceipt,
 )
 from sqlalchemy import select
+from test_telegram_answer_trace import delivered_card
 from test_telegram_business import OWNER, TOKEN
 from test_telegram_personal import bound, ordinary
 
@@ -706,7 +707,7 @@ async def test_blocked_turn_keeps_failed_event_and_trace_link(setup, monkeypatch
     from app.ai.models import ProviderRequest
     from app.integrations import telegram_personal_dialogue as dialogue
 
-    _, sessions, fake, integration_id = await bound(setup)
+    client, sessions, fake, integration_id = await bound(setup)
     edits = editable_transport(fake)
     await provider(sessions, integration_id)
 
@@ -732,4 +733,8 @@ async def test_blocked_turn_keeps_failed_event_and_trace_link(setup, monkeypatch
                               'sensitive_categories': ['phone'], 'sensitive_sources': ['prompt']}
     owner, _, text, options = edits[-1]
     assert owner == OWNER and text.endswith('Как я ответил') and '555' not in text
-    assert options['entities'][-1]['url'].endswith(f'startapp=run__{job.run_id}')
+    url = options['entities'][-1]['url']
+    assert url.endswith(f'startapp=run__{job.run_id}')
+    card = await delivered_card(client, url, token=TOKEN, user_id=OWNER)
+    assert (card['status'], card['outcome'], card['channel'], card['question']) == ('failed', 'blocked', 'Telegram', None)
+    assert card['error']['sensitive_sources'] == ['prompt'] and '555' not in str(card)

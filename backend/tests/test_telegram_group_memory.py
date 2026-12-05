@@ -211,3 +211,28 @@ async def test_group_can_read_one_hundred_messages_and_continue_from_cursor(setu
     await group_iteration(integration_id)
     assert len(model.requests) == 3
     assert fake.sent[-1][1] == "История просмотрена.\n\nКак я ответил"
+
+
+async def test_failed_group_answer_carries_the_owner_trace_link(setup, monkeypatch):
+    from app.ai.errors import ProviderError
+    from app.integrations.telegram_group import group_iteration
+
+    client, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    monkeypatch.setattr(fake, "send_message", send_group_reply)
+
+    class FailingService(Service):
+        async def complete(self, *args, **kwargs):
+            raise ProviderError("opaque provider body", http_status=503)
+
+    monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: FailingService())
+    fake.updates = [group(10, "/aelys_enable@aelys_test_bot"), group(11, "@aelys_test_bot Что нового?", sender=777)]
+    await service.poll_once(integration_id, timeout=0)
+    await group_iteration(integration_id)
+    await group_iteration(integration_id)
+    _, wire, options = fake.sent[-1]
+    assert wire == "Не удалось получить ответ. Попробуй ещё раз.\n\nКак я ответил"
+    card = await delivered_card(client, options["entities"][-1]["url"], token=TOKEN, user_id=OWNER)
+    assert (card["status"], card["outcome"], card["channel"]) == ("failed", "failed", "Telegram Group")
+    assert (card["question"], card["error"]["code"]) == ("@aelys_test_bot Что нового?", "PROVIDER_UPSTREAM_FAILED")
+    assert card["provider_called"] is True and "opaque provider body" not in str(card)
