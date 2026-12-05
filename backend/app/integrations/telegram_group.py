@@ -41,10 +41,15 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .telegram_answer_format import answer_trace_url, presented_answer_message
+from .telegram_command_errors import error_code
 from .telegram_models import TelegramGroup, TelegramGroupMessage, TelegramIntegration
 from .telegram_personal import authorize
 from .telegram_task_suggestions import lock_integration
-from .telegram_trace_steps import tool_step_recorder
+from .telegram_trace_steps import (
+    provider_reached,
+    record_run_failed,
+    tool_step_recorder,
+)
 
 logger = logging.getLogger(__name__)
 _HISTORY_SCOPE = "telegram.group.history"
@@ -318,12 +323,20 @@ async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGr
         async with asyncio.timeout(55):
             result = await run_tool_turn(service, UUID(run.id), request, messages, registry, context,
                 parse_call=ai_api._tool_call, max_steps=5, on_event=tool_step_recorder(db, run.id), cancel_check=cancelled, on_usage=account)
-        run.status, run.model = ("completed" if result.text.strip() else "failed"), result.model
-        return (result.text.strip(), run.id) if result.text.strip() else ("Не удалось получить ответ. Попробуй уточнить вопрос.", None)
-    except Exception:  # noqa: BLE001 - keep provider errors and participant text out of logs
+        run.model = result.model
+        if result.text.strip():
+            run.status = "completed"
+            return result.text.strip(), run.id
+        run.status = "failed"
+        await record_run_failed(db, run.id, "AI_UNAVAILABLE", provider_called=True)
+        return "Не удалось получить ответ. Попробуй уточнить вопрос.", run.id
+    except Exception as exc:  # noqa: BLE001 - keep provider errors and participant text out of logs
         run.status = "failed"
         logger.info("Telegram group generation unavailable")
-        return "Не удалось получить ответ. Попробуй ещё раз.", None
+        code = "AI_TIMEOUT" if isinstance(exc, TimeoutError) else error_code(exc, "AI_ERROR")
+        await record_run_failed(db, run.id, code, provider_called=provider_reached(code, used=bool(run.token_counts)), error=exc)
+        # The fallback still carries the owner-only trace link of this failed run.
+        return "Не удалось получить ответ. Попробуй ещё раз.", run.id
     finally:
         run.completed_at = now()
         await db.commit()

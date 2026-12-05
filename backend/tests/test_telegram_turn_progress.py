@@ -119,11 +119,13 @@ async def test_turn_edits_one_status_and_only_bound_owner_can_stop(setup, monkey
     [terminal] = edits
     assert terminal["reply_markup"] == {"inline_keyboard": []}
     assert terminal["text"].startswith("Остановлено" if stop else "Готовый ответ")
-    if stop:
-        assert "Как я ответил" not in terminal["text"] and "entities" not in terminal
     assert sum(method == initial_method for method, _ in calls) == 1
     async with sessions() as db:
         run = (await db.scalars(select(AIRun))).one()
+    # A stopped run keeps its owner-only trace link; only the Stop button goes away.
+    assert terminal["text"].endswith("Как я ответил")
+    assert terminal["entities"][-1]["url"].endswith(f"startapp=run__{run.id}")
+    async with sessions() as db:
         job = (await db.scalars(select(TelegramGuestJob if is_guest else TelegramPersonalJob))).one()
         assert run.status == ("cancelled" if stop else "completed")
         assert job.state == ("failed" if stop else "done")

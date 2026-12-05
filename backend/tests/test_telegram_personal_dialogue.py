@@ -699,3 +699,37 @@ async def test_trigger_tool_bound_to_current_private_request(setup, monkeypatch,
                 "instruction": command[command.index("пришли" if delivery == "telegram" else "кратко"):],
                 "read_scopes": scopes, "include_event_text": event_text, "delivery": delivery,
             }
+
+
+async def test_blocked_turn_keeps_failed_event_and_trace_link(setup, monkeypatch, editable_transport):
+    from app.ai.egress import ensure_safe_request
+    from app.ai.models import ProviderRequest
+    from app.integrations import telegram_personal_dialogue as dialogue
+
+    _, sessions, fake, integration_id = await bound(setup)
+    edits = editable_transport(fake)
+    await provider(sessions, integration_id)
+
+    class EgressService(Service):
+        async def complete(self, run_id, request, messages, **kwargs):
+            ensure_safe_request(ProviderRequest('test', messages))
+            return await super().complete(run_id, request, messages, **kwargs)
+
+    model = EgressService()
+    model.requests = []
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: model)
+    fake.updates = [ordinary(1, 'Запомни номер +7 (701) 555-12-34')]
+    await service.poll_once(integration_id, timeout=0)
+    await dialogue.personal_iteration(integration_id)
+    await dialogue.wait_for_personal_turns()
+    assert not model.requests
+    async with sessions() as db:
+        job = (await db.scalars(select(TelegramPersonalJob))).one()
+        failed = await db.scalar(select(AIRunEvent).where(AIRunEvent.run_id == job.run_id,
+                                                         AIRunEvent.event_type == 'ai.run.failed'))
+    assert job.error_code == 'SENSITIVE_DATA_BLOCKED'
+    assert failed.payload == {'code': 'SENSITIVE_DATA_BLOCKED', 'provider_called': False,
+                              'sensitive_categories': ['phone'], 'sensitive_sources': ['prompt']}
+    owner, _, text, options = edits[-1]
+    assert owner == OWNER and text.endswith('Как я ответил') and '555' not in text
+    assert options['entities'][-1]['url'].endswith(f'startapp=run__{job.run_id}')

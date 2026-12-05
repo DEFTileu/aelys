@@ -77,6 +77,7 @@ from .telegram_personal_queue import (
     claim_personal_job,
     notify_interrupted_personal_jobs,
 )
+from .telegram_trace_steps import provider_reached, record_run_failed
 from .telegram_turn_progress import (
     CANCELLED,
     STOPPED,
@@ -206,7 +207,8 @@ class _LiveDraft:
             await self._client.aclose()
 
 
-async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), notify: bool = True, progress: TurnProgress | None = None) -> None:
+async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), notify: bool = True,
+                   progress: TurnProgress | None = None, error: BaseException | None = None) -> None:
     async with database.SessionLocal() as db:
         job = await db.get(TelegramPersonalJob, job_id)
         if not job or job.state != 'running':
@@ -219,6 +221,8 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
         job.version += 1
         if job.run_id and await fail_run(db, job.run_id, job.owner_id, usage):
             code = job.error_code = CANCELLED
+        elif job.run_id:
+            await record_run_failed(db, job.run_id, code, provider_called=provider_reached(code, used=bool(usage)), error=error)
         writes: dict[str, int] = {}
         if notify and code != CANCELLED:
             if job.run_id:
@@ -246,7 +250,7 @@ async def _failure(job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (
             integration_id, STOPPED if code == CANCELLED
             else personal_failure_notice(code, job_id, run_id, sum(writes.values()), writes.get('create_task', 0),
                                         rule_paused=bool(writes.get(PAUSE))),
-            job_id=job_id, progress=progress,
+            job_id=job_id, progress=progress, answer_run_id=run_id,
         )
     except Exception:  # noqa: BLE001 - no request bodies or provider/token errors in logs
         logger.info('Telegram personal failure notice unavailable')
@@ -569,7 +573,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
             code = safe_code(exc.code, 'AI_ERROR')
         else:
             code = error_code(exc, 'TOOL_ERROR' if isinstance(exc, RuntimeError) else 'AI_ERROR')
-        await _failure(job_id, code, usage=tuple(service.usage.records()) if service else (), progress=progress)
+        await _failure(job_id, code, usage=tuple(service.usage.records()) if service else (), progress=progress, error=exc)
 
 
 async def _bounded_process(integration_id: str, job_id: str | None) -> None:

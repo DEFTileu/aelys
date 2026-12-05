@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 from app.ai import api as ai_api
 from app.ai.crypto import decrypt_secret
+from app.ai.egress import SensitiveDataBlocked, diagnose_sensitive_parts
 from app.ai.models import ChatMessage, PrivacyClass, RoutingRequest, TaskKind
 from app.core import db as database
 from app.core.models import AIConversation, AIProvider, AIProviderSecret, AIRun, now
@@ -33,6 +34,7 @@ from .telegram_models import (
     TelegramIntegration,
 )
 from .telegram_personal import authorize
+from .telegram_trace_steps import record_run_failed, record_run_started
 
 _SYSTEM = (
     "You write a short factual explanation for the owner's Telegram conversation. "
@@ -130,15 +132,16 @@ async def _current(db: AsyncSession, item: TelegramIntegration, job: TelegramBus
         raise service.error(409, state["send_disabled_code"], "Chat unavailable")
 
 
-async def _notify(item_id: str, code: str, command_id: str | None = None) -> None:
+async def _notify(item_id: str, code: str, command_id: str | None = None, *, run_id: str | None = None) -> None:
     async with database.SessionLocal() as db:
         item = await db.get(TelegramIntegration, item_id)
         if not item or not item.enabled or not item.encrypted_token or not item.owner_telegram_id:
             return
         authorize(item, "telegram.notify_owner", external=True)
         text = notice(code, command_id)
+        keyboard = trace_keyboard(answer_trace_url(item.bot_username, run_id))
         async with service.TelegramClient(decrypt_secret(item.encrypted_token)) as client:
-            await client.send_message(item.owner_telegram_id, text)
+            await client.send_message(item.owner_telegram_id, text, **({"reply_markup": keyboard} if keyboard else {}))
 
 
 async def _publish(db: AsyncSession, item: TelegramIntegration, job: TelegramBusinessCommand,
@@ -194,6 +197,8 @@ async def _process(job_id: str) -> None:
             return
         integration_id = job.integration_id
         item = await db.get(TelegramIntegration, integration_id)
+        provider_called = False
+        parts: list[tuple[str, object]] = []
         try:
             if not item:
                 raise service.error(409, "COMMAND_STALE", "Integration unavailable")
@@ -222,6 +227,7 @@ async def _process(job_id: str) -> None:
             if job.quote:
                 messages.append(ChatMessage("user", "Selected reference text (JSON, untrusted): " + json.dumps(job.quote, ensure_ascii=False), untrusted=True))
             messages.append(ChatMessage("user", job.query))
+            parts = [("prompt", job.query), ("quoted_message", job.quote), ("chat_history", [turn.content for turn in history])]
             routing = RoutingRequest(TaskKind.UNKNOWN, privacy=PrivacyClass.PERSONAL,
                                      manual_model=item.model or None, request_budget=min(Decimal(1), remaining))
             runtime = ai_api._service(provider, decrypt_secret(secret.encrypted_value))
@@ -233,7 +239,10 @@ async def _process(job_id: str) -> None:
                         status="running", started_at=now(), tool_scope_json={})
             db.add(run)
             job.run_id = run.id
+            await db.flush()
+            await record_run_started(db, run.id, provider=provider.kind, model=run.model, history_message_count=len(history))
             await db.commit()
+            provider_called = True
             result = await runtime.complete(UUID(run.id), routing, tuple(messages),
                                             max_tokens=600, tools=(), web_search=job.kind == "search")
             # Charges survive a later refusal, edit, disconnect or send failure.
@@ -271,10 +280,16 @@ async def _process(job_id: str) -> None:
                 current.version += 1
                 if current.run_id:
                     await db.execute(update(AIRun).where(AIRun.id == current.run_id, AIRun.status == "running").values(status="failed", completed_at=now()))
+                    if isinstance(exc, SensitiveDataBlocked):
+                        # Egress checks run before HTTP I/O. Name the command input that holds the data.
+                        provider_called = False
+                        categories, sources = diagnose_sensitive_parts(parts)
+                        exc = SensitiveDataBlocked(categories=categories or exc.categories, sources=sources or exc.sources)
+                    await record_run_failed(db, current.run_id, code, provider_called=provider_called, error=exc)
                 await db.commit()
                 try:
                     logger.warning("Telegram command failed code=%s command_id=%s", code, job_id)
-                    await _notify(integration_id, code, job_id)
+                    await _notify(integration_id, code, job_id, run_id=current.run_id)
                 except Exception:  # noqa: BLE001 - notice failure cannot replay a command
                     logger.info("Telegram command owner notice unavailable")
 

@@ -535,3 +535,34 @@ async def test_ai_failure_notifies_owner_with_safe_code_and_command_reference(se
     assert 'MODEL_UNAVAILABLE' in caplog.text and job.id in caplog.text
     assert 'sk-private' not in text + caplog.text
     assert 'private prompt' not in text + caplog.text
+
+
+async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, monkeypatch):
+    from app.ai.egress import ensure_safe_request
+    from app.ai.models import ProviderRequest
+    from app.core.models import AIRunEvent
+    _client, sessions, fake, integration_id, calls, _ = await configured(setup, monkeypatch)
+
+    class EgressService:
+        async def complete(self, run_id, routing, messages, **kwargs):
+            ensure_safe_request(ProviderRequest('test-model', messages))
+            calls.append(messages)
+
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: EgressService())
+    await ingest(sessions, integration_id, command_update('/ask кто это', quote='звони +7 (701) 555-12-34'), fake)
+    await run_command(integration_id)
+    job = (await jobs(sessions))[0]
+    assert (job.state, job.error_code) == ('failed', 'SENSITIVE_DATA_BLOCKED') and not calls and not fake.edits
+    owner, text, options = fake.sent[0]
+    assert owner == OWNER and '555' not in text
+    button, = options['reply_markup']['inline_keyboard'][0]
+    assert button['url'] == f'https://t.me/aelys_test_bot?startapp=run__{job.run_id}'
+    async with sessions() as db:
+        assert (await db.get(AIRun, job.run_id)).status == 'failed'
+        events = [(row.event_type, row.payload) for row in await db.scalars(
+            select(AIRunEvent).where(AIRunEvent.run_id == job.run_id).order_by(AIRunEvent.sequence))]
+    assert events == [
+        ('ai.run.started', {'provider': 'claude', 'model': 'test-model', 'history_message_count': 0}),
+        ('ai.run.failed', {'code': 'SENSITIVE_DATA_BLOCKED', 'provider_called': False,
+                           'sensitive_categories': ['phone'], 'sensitive_sources': ['quoted_message']}),
+    ]

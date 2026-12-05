@@ -73,6 +73,7 @@ from .telegram_answer_format import (
 from .telegram_command_errors import error_code
 from .telegram_models import TelegramGuestJob, TelegramIntegration
 from .telegram_personal import authorize
+from .telegram_trace_steps import provider_reached, record_run_failed
 from .telegram_transport import TelegramError
 from .telegram_turn_progress import (
     CANCELLED,
@@ -653,9 +654,11 @@ async def _deliver_guest_reply(
 
 async def _failure(
     job_id: str, code: str, *, usage: tuple[UsageRecord, ...] = (), reply: bool = True, progress: TurnProgress | None = None,
+    error: BaseException | None = None,
 ) -> None:
     guest_query_id: str | None = None
     integration_id: str | None = None
+    run_id: str | None = None
     async with database.SessionLocal() as db:
         job = await db.get(TelegramGuestJob, job_id)
         if not job or job.state != "running":
@@ -674,6 +677,9 @@ async def _failure(
         job.version += 1
         if job.run_id and await fail_run(db, job.run_id, job.owner_id, usage):
             code = job.error_code = CANCELLED
+        elif job.run_id:
+            await record_run_failed(db, job.run_id, code, provider_called=provider_reached(code, used=bool(usage)), error=error)
+        run_id = job.run_id
         await db.commit()
 
     if reply and (guest_query_id or progress) and integration_id:
@@ -682,7 +688,7 @@ async def _failure(
             job_id,
             guest_query_id,
             _GUEST_FAILURES.get(code, _GUEST_FAILURES["AI_ERROR"]),
-            answer_run_id=None,
+            answer_run_id=run_id,
             progress=progress,
         )
 
@@ -1027,7 +1033,7 @@ async def _process(job_id: str, progress: TurnProgress) -> None:
         code = error_code(exc, "TOOL_ERROR" if isinstance(exc, RuntimeError) else "AI_ERROR")
         await _failure(
             job_id, code, usage=tuple(service.usage.records()) if service else (),
-            progress=progress if progress.run_id is not None else None,
+            progress=progress if progress.run_id is not None else None, error=exc,
         )
 
 
