@@ -376,6 +376,32 @@ async def test_returns_saved_reply_of_this_run_only(trace_db):
     assert PRIVATE not in response.text
 
 
+async def test_failed_job_never_projects_another_assistant_message(trace_db):
+    client, sessions, run, integration = trace_db
+    async with sessions.begin() as session:
+        saved = await session.get(AIRun, run.id)
+        saved.status = "failed"
+        job = await session.scalar(select(TelegramPersonalJob).where(TelegramPersonalJob.run_id == run.id))
+        job.state = "failed"
+        fact = OwnerMemoryFact(owner_id=integration.owner_id, text="foreign memory fact", kind="fact", source="api",
+                               normalized_hash="foreign")
+        session.add(fact)
+        await session.flush()
+        foreign = AIMessage(conversation_id=run.conversation_id, role="assistant", content="foreign assistant answer",
+                            source_refs_json=[{"kind": "owner_memory_fact", "id": fact.id, "version": 1}])
+        session.add(foreign)
+        await session.flush()
+        session.add_all([
+            event(run, 1, "ai.run.completed", {"reply_message_id": foreign.id, "outcome": "reply"}),
+            event(run, 2, "ai.run.failed", {"code": "AI_ERROR", "provider_called": True}),
+        ])
+    response = await client.get(f"{API}/{run.id}", headers=headers())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["outcome"], body["answer"], body["memory_facts"]) == ("failed", "failed", None, [])
+    assert "foreign assistant answer" not in response.text and "foreign memory fact" not in response.text
+
+
 async def delivered_card(client, url, *, token, user_id, status=200):
     run_id = url.split("?startapp=run__")[1]
     response = await client.get(f"{API}/{run_id}", headers=headers(signed(token=token, user_id=user_id)))

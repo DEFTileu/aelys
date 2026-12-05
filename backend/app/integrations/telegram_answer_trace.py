@@ -417,6 +417,9 @@ async def answer_trace(
         if not delivered and chat.deleted_at is not None:
             raise missing
 
+    origin = asked or guest
+    # A failed or running job never projects another assistant message as its answer.
+    settled = run.status == "completed" and (origin is None or origin.state == "done")
     events = await db.stream_scalars(select(AIRunEvent).where(
         AIRunEvent.run_id == run.id, AIRunEvent.event_type.in_(EVENT_TYPES),
     ).order_by(AIRunEvent.sequence).execution_options(yield_per=100))
@@ -440,7 +443,7 @@ async def answer_trace(
         elif event.event_type == "ai.run.completed":
             completed_count = valid_count
             message_id = event.payload.get("reply_message_id")
-            if isinstance(message_id, str) and 0 < len(message_id) <= 36:
+            if settled and isinstance(message_id, str) and 0 < len(message_id) <= 36:
                 reply_id = message_id
             if event.payload.get("outcome") in COMPLETED_OUTCOMES:
                 completed_outcome = event.payload["outcome"]
@@ -449,22 +452,14 @@ async def answer_trace(
         else:
             _project_step(steps, event)
 
-    if delivered and delivered.search_urls is not None:
-        steps["business-search"] = TraceStep(
-            id=run.id, kind="web_search", label=TOOL_LABELS["web_search"], status="completed",
-            query=delivered.question[:2000], sources=_sources([{"url": url} for url in delivered.search_urls]),
-        )
-    sources: dict[str, TraceSource] = {}
-    for step in steps.values():
-        for source in step.sources:
-            sources.setdefault(source.url, source)
     question: str | None = None
     quote: str | None = None
     answer: str | None = None
     asked_at: datetime | None = None
-    origin = asked or guest
+    note: str | None = None
     if delivered:
         question, quote, answer, asked_at = delivered.question, delivered.quote, delivered.answer, delivered.asked_at
+        note = delivered.outcome_note
     elif origin:
         question = asked.text if asked else guest.prompt_text if guest else None
         quote = asked.quote if asked else guest.quote if guest else None
@@ -472,9 +467,29 @@ async def answer_trace(
         answer = await db.scalar(select(AIMessage.content).where(
             AIMessage.id == reply_id, AIMessage.conversation_id == run.conversation_id, AIMessage.role == "assistant",
         )) if reply_id else None
-    if not answer:
+    if failure and "known_secret" in failure.sensitive_categories:
+        # A provider credential matched; reading time cannot recognize it, least of all after a rotation.
+        question = quote = note = None
+    elif failure and failure.code == "SENSITIVE_DATA_BLOCKED":
+        located = set(failure.sensitive_sources)
+        # Without a located input, any of them may hold the match.
+        if not located or located & {"incoming_message", "prompt"}:
+            question = None
+        if not located or "quoted_message" in located:
+            quote = None
+    if not answer or run.status != "completed" or failure is not None:
         question, quote = _withheld(question), _withheld(quote)
-    note = _withheld(delivered.outcome_note) if delivered else None
+    note = _withheld(note)
+
+    if delivered and delivered.search_urls is not None:
+        steps["business-search"] = TraceStep(
+            id=run.id, kind="web_search", label=TOOL_LABELS["web_search"], status="completed",
+            query=question[:2000] if question else None, sources=_sources([{"url": url} for url in delivered.search_urls]),
+        )
+    sources: dict[str, TraceSource] = {}
+    for step in steps.values():
+        for source in step.sources:
+            sources.setdefault(source.url, source)
     summary = summarize(run, chat, model, failure.code if failure else None, provider_called)
     status = safe_label(run.status)
     outcome: Outcome

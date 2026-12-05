@@ -236,3 +236,34 @@ async def test_failed_group_answer_carries_the_owner_trace_link(setup, monkeypat
     assert (card["status"], card["outcome"], card["channel"]) == ("failed", "failed", "Telegram Group")
     assert (card["question"], card["error"]["code"]) == ("@aelys_test_bot Что нового?", "PROVIDER_UPSTREAM_FAILED")
     assert card["provider_called"] is True and "opaque provider body" not in str(card)
+
+
+async def test_blocked_group_mention_never_echoes_its_text(setup, monkeypatch):
+    from app.ai.egress import ensure_safe_request
+    from app.ai.models import ProviderRequest
+    from app.integrations.telegram_group import group_iteration
+
+    client, sessions, fake, integration_id = await bound(setup)
+    await provider(sessions, integration_id)
+    monkeypatch.setattr(fake, "send_message", send_group_reply)
+
+    class EgressService(Service):
+        last_provider_called = False  # the egress check runs before any HTTP request
+
+        async def complete(self, run_id, request, messages, **kwargs):
+            ensure_safe_request(ProviderRequest("test", messages))
+            return await super().complete(run_id, request, messages, **kwargs)
+
+    monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: EgressService())
+    email = "fixture.person@example.org"
+    fake.updates = [group(10, "/aelys_enable@aelys_test_bot"), group(11, f"@aelys_test_bot напиши {email}", sender=777)]
+    await service.poll_once(integration_id, timeout=0)
+    await group_iteration(integration_id)
+    await group_iteration(integration_id)
+    _, wire, options = fake.sent[-1]
+    assert wire.startswith("Не удалось получить ответ.") and email not in wire
+    card = await delivered_card(client, options["entities"][-1]["url"], token=TOKEN, user_id=OWNER)
+    # The delivered fallback notice is not an answer, so it never lifts redaction of the question.
+    assert (card["status"], card["outcome"], card["answer"], card["question"]) == ("failed", "blocked", None, None)
+    assert (card["provider_called"], card["error"]["sensitive_categories"]) == (False, ["email"])
+    assert email not in json.dumps(card, ensure_ascii=False)

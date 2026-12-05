@@ -68,7 +68,11 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
             # The bot's own reply row shares the run but never awaits a reply itself.
             question.run_id == run.id, question.reply_state != "none",
         ))).one_or_none()
-        return DeliveredAnswer(row[0].body, row[1].body if row[1] else None, row[0].sent_at) if row else None
+        if not row:
+            return None
+        # A failed run's fallback notice is never an answer to its question.
+        reply = row[1].body if row[1] and run.status == "completed" else None
+        return DeliveredAnswer(row[0].body, reply, row[0].sent_at)
 
     source = TelegramBusinessMessage
     connection = TelegramBusinessConnection

@@ -174,6 +174,28 @@ async def test_local_media_handoff_never_reaches_provider_and_hides_file_id(setu
     assert "private-file-id" not in raw and PRIVATE not in raw
 
 
+async def test_provider_key_in_a_business_message_never_reaches_the_trace(setup, monkeypatch):
+    from app.ai.crypto import encrypt_secret
+    from app.core.models import AIProviderSecret
+
+    client, sessions, fake = setup
+    key = "synthetic-provider-secret"
+    requests = await harness(client, sessions, fake, monkeypatch, [f"мой ключ {key}"])
+    assert requests == []
+    owner, text, options = fake.sent[-1]
+    assert owner == OWNER and key not in text
+    button, = options["reply_markup"]["inline_keyboard"][0]
+    card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
+    assert (card["outcome"], card["provider_called"], card["question"], card["answer"]) == ("blocked", False, None, None)
+    assert (card["error"]["sensitive_categories"], card["error"]["sensitive_sources"]) == (["known_secret"], [])
+    assert key not in json.dumps(card, ensure_ascii=False)
+    # After a rotation no reading-time check knows the old key, so it must stay withheld by category.
+    async with sessions.begin() as db:
+        (await db.scalar(select(AIProviderSecret))).encrypted_value = encrypt_secret("rotated-provider-secret")
+    card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
+    assert card["question"] is None and key not in json.dumps(card, ensure_ascii=False)
+
+
 @pytest.mark.parametrize("change", ["edit", "delete"])
 async def test_failure_link_survives_a_manual_retry_until_the_question_changes(setup, monkeypatch, change):
     client, sessions, fake = setup
