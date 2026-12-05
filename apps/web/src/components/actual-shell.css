@@ -1,6 +1,12 @@
 .actual-desktop { background: var(--canvas); color: var(--ink); }
 .actual-desktop .actual-theme { width: 40px; height: 40px; justify-content: center; padding: 0; border-radius: 50%; }
-.actual-desktop .shell-main { background: var(--canvas); scrollbar-color: var(--line-strong) transparent; }
+.actual-desktop .shell-main { background: var(--canvas); }
+/* macOS-style: scrollbars stay invisible until the pointer is over the scroller */
+.actual-desktop * { scrollbar-color: transparent transparent; }
+.actual-desktop *:hover { scrollbar-color: var(--line-strong) transparent; }
+/* the desktop shell scrolls inside .shell-main only; stop the whole page from rubber-banding */
+html, body { overscroll-behavior: none; }
+html:has(.actual-desktop), html:has(.actual-desktop) body { overflow: hidden; }
 .actual-desktop .shell-sidebar { background: var(--surface-soft); border-color: var(--line); }
 .actual-desktop .shell-nav-item { color: #2A2830; }
 .actual-desktop .shell-nav-item:hover, .actual-desktop .shell-user-settings:hover { background: rgba(128,118,140,.14); }

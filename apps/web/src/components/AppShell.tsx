@@ -156,6 +156,7 @@ function DesktopShell({ route, apiStatus, children, theme, onToggleTheme, mobile
 
   return <div className={mobile ? `mobile-shell${isHome ? ' mobile-shell--home' : ''}` : 'shell-root actual-desktop'} data-screen-label={screen ?? route} data-route={route} style={mobile ? shellVars(settings, theme, glass) : { ...shellVars(settings, theme, glass), '--side-w': `${sideW}px`, gridTemplateColumns: `${sideW}px minmax(0,1fr)` } as CSSProperties}>
         {mobile && <MobileShell route={route} apiStatus={apiStatus} theme={theme} onToggleTheme={onToggleTheme} chromeOnly>{null}</MobileShell>}
+        {!mobile && <div data-tauri-drag-region aria-hidden="true" style={{ position: "fixed", top: 0, left: 0, right: 0, height: 20, zIndex: 50 }} />}
         {!mobile && <aside className="shell-sidebar" aria-label="Main navigation">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '0 8px 24px' }}>
             <DeveloperLogo />
