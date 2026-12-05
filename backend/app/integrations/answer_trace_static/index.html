@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
     <title>Как я ответил · Aelys</title>
-    <link rel="stylesheet" href="/telegram/answer-trace/style.css?v=journal-v1">
+    <link rel="stylesheet" href="/telegram/answer-trace/style.css?v=trace-v2">
     <script id="telegram-sdk" src="https://telegram.org/js/telegram-web-app.js" async></script>
-    <script src="/telegram/answer-trace/app.js?v=journal-v1" defer></script>
+    <script src="/telegram/answer-trace/app.js?v=trace-v2" defer></script>
   </head>
   <body>
     <main>
@@ -30,6 +30,40 @@
       </section>
 
       <article id="trace" hidden>
+        <section class="card run-card" aria-labelledby="run-channel">
+          <div class="run-head">
+            <h2 id="run-channel" class="run-channel"></h2>
+            <span id="run-status" class="pill"></span>
+          </div>
+          <p id="run-chat" class="secondary" hidden></p>
+          <dl class="facts">
+            <div><dt>Провайдер</dt><dd id="run-provider"></dd></div>
+            <div><dt>Модель</dt><dd id="model"></dd></div>
+            <div><dt>Отправка провайдеру</dt><dd id="run-provider-called"></dd></div>
+            <div><dt>Токены и стоимость</dt><dd id="usage"></dd></div>
+            <div><dt>История</dt><dd id="history-count"></dd></div>
+            <div><dt>Длительность</dt><dd id="duration"></dd></div>
+          </dl>
+        </section>
+        <section id="error-card" class="card error-card" aria-labelledby="error-card-title" hidden>
+          <div class="run-head">
+            <h2 id="error-card-title">Почему запуск не завершился</h2>
+            <code id="error-code" class="pill pill-danger"></code>
+          </div>
+          <p id="error-notice"></p>
+          <div id="sensitive" hidden>
+            <h3 class="section-title">Что обнаружено</h3>
+            <ul id="sensitive-categories" class="chips"></ul>
+            <h3 class="section-title">Где в контексте</h3>
+            <ul id="sensitive-sources" class="chips"></ul>
+            <p id="sensitive-hint" class="hint"></p>
+          </div>
+        </section>
+        <section id="outcome-card" class="card" aria-labelledby="outcome-title" hidden>
+          <h2 id="outcome-title"></h2>
+          <p id="outcome-text" class="secondary"></p>
+          <blockquote id="outcome-note" hidden></blockquote>
+        </section>
         <header class="asker">
           <span id="asker-avatar" class="avatar" aria-hidden="true"></span>
           <b id="asker-name"></b>
@@ -41,7 +75,6 @@
         </section>
         <button id="summary-toggle" class="summary" type="button" aria-expanded="true" aria-controls="trace-panel">
           <span id="summary-title"></span>
-          <span id="duration" class="secondary"></span>
           <span class="chevron" aria-hidden="true">⌄</span>
         </button>
         <div id="trace-panel">
@@ -50,11 +83,7 @@
             <ol id="steps" class="step-list"></ol>
           </section>
           <section class="context-section" aria-labelledby="context-title">
-            <h2 id="context-title" class="section-title">Контекст</h2>
-            <p id="history-count"></p>
-            <p id="model" class="secondary"></p>
-            <p id="usage" class="secondary"></p>
-            <h3 class="section-title">Использованная память</h3>
+            <h2 id="context-title" class="section-title">Использованная память</h2>
             <ul id="memory-facts" class="memory-list"></ul>
           </section>
         </div>

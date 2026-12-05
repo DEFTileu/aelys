@@ -12,6 +12,10 @@
   --button: #7c3aed;
   --button-text: #fff;
   --line: rgb(167 139 250 / .18);
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --info: #60a5fa;
   --tile-l: 44%;
   color: var(--page-text);
   background: var(--page-bg);
@@ -88,7 +92,6 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outlin
 .chevron { margin-left: .125rem; line-height: 1; padding-bottom: .375rem; color: var(--secondary); transition: transform 150ms ease; }
 .summary[aria-expanded="false"] .chevron { transform: rotate(-90deg); }
 #trace-panel { padding-top: .5rem; }
-#model { font-size: .875rem; margin-top: .25rem; }
 
 /* The saved reply, then a "Источники N" pill with a popover and a copy button. */
 .answer { margin-top: 1.5rem; font-size: 1.0625rem; line-height: 1.6; }
@@ -183,8 +186,6 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outlin
 
 /* Context: memory facts read as quoted bubbles. */
 .context-section, .sources-section { margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--line); }
-#history-count { color: var(--secondary); font-size: .9375rem; }
-.context-section h3 { margin-top: 1rem; }
 .memory-list { display: grid; gap: .5rem; }
 .memory-list li:not(.empty) {
   padding: .625rem .875rem;
@@ -253,7 +254,59 @@ html:has(dialog[open]) { overflow: hidden; }
   @keyframes sheet-enter { from { transform: translateY(1.5rem); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 }
 
-#sessions-list > li { padding-block: .75rem; border-bottom: 1px solid var(--line); }
-#sessions-list button { max-width: 100%; overflow-wrap: anywhere; text-align: start; }
-#sessions-list p { margin-top: .35rem; font-size: .875rem; }
-#sessions-list { margin-bottom: 1rem; }
+#sessions-list { display: grid; gap: .625rem; margin-bottom: 1rem; }
+#sessions-list button { max-width: 100%; overflow-wrap: anywhere; }
+
+/* Run inspector: one card per question the owner asks of a run. */
+.card { margin-bottom: 1rem; padding: 1rem 1.125rem; border: 1px solid var(--line); border-radius: 1.125rem; background: var(--surface); }
+.card h2 { font-size: 1rem; font-weight: 600; }
+.run-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.run-head h2, .run-channel { flex: 1 1 auto; min-width: 0; font-size: 1rem; font-weight: 600; }
+.run-card > p { margin-top: .25rem; font-size: .9375rem; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: .1875rem .625rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: .8125rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+code.pill { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 500; }
+.pill-ok { color: var(--ok); }
+.pill-warn { color: var(--warn); }
+.pill-danger { color: var(--danger); }
+.pill-info { color: var(--info); }
+.pill-muted { color: var(--secondary); }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: .75rem 1rem; margin: .875rem 0 0; }
+.facts div { min-width: 0; }
+.facts dt { color: var(--secondary); font-size: .75rem; letter-spacing: .02em; }
+.facts dd { margin: .125rem 0 0; font-size: .9375rem; }
+#history-count { color: inherit; font-size: .9375rem; }
+#model { margin-top: .125rem; font-size: .9375rem; }
+.error-card { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.error-card > p { margin-top: .625rem; }
+.error-card .section-title { margin: 1rem 0 .5rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.chip { padding: .3125rem .75rem; border-radius: 999px; background: var(--soft); font-size: .875rem; }
+.hint { margin-top: 1rem; padding: .625rem .875rem; border-radius: .75rem; background: var(--soft); color: var(--secondary); font-size: .875rem; }
+#outcome-card p { margin-top: .375rem; }
+#outcome-note { margin: .75rem 0 0; padding: .5rem .875rem; border-left: 3px solid var(--warn); border-radius: .25rem .75rem .75rem .25rem; background: var(--soft); white-space: pre-wrap; }
+.journal-entry {
+  display: grid;
+  gap: .3125rem;
+  width: 100%;
+  padding: .875rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+  color: inherit;
+  text-align: start;
+}
+.journal-model { font-size: .9375rem; }
+.journal-meta { font-size: .8125rem; }

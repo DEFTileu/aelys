@@ -169,6 +169,98 @@
 
   const DONE = new Set(['completed', 'succeeded', 'success']);
 
+  // Closed enums from the server. Unknown values are dropped, never shown raw.
+  const OUTCOMES = {
+    reply: ['Выполнен', 'ok'], completed: ['Выполнен', 'ok'], blocked: ['Заблокирован локально', 'danger'],
+    failed: ['Ошибка', 'danger'], handoff: ['Передан владельцу', 'warn'], no_reply: ['Без ответа', 'muted'],
+    cancelled: ['Отменён', 'muted'], running: ['Выполняется', 'info'], edited: ['Изменён владельцем', 'muted'],
+    unknown: ['Статус неизвестен', 'muted'],
+  };
+  const OUTCOME_NOTES = {
+    handoff: ['Передан владельцу', 'Автоответчик не стал отвечать сам и передал переписку вам.'],
+    no_reply: ['Без ответа', 'Модель решила, что это сообщение не требует ответа.'],
+    cancelled: ['Отменён', 'Запуск остановлен до готового ответа. Уже выполненные действия сохранены.'],
+    running: ['Выполняется', 'Запуск ещё не завершён. Откройте карточку позже.'],
+    edited: ['Изменён владельцем', 'Вы отправили свой текст вместо черновика.'],
+  };
+  const CATEGORIES = {
+    api_key: 'API-ключ', token: 'Токен доступа', private_key: 'Приватный ключ', bearer_token: 'Bearer-токен',
+    jwt: 'JWT-токен', credential: 'Пароль или секрет', url_credentials: 'Логин и пароль в ссылке',
+    email: 'Адрес почты', phone: 'Номер телефона', id_document: 'Номер документа (ИИН, паспорт)',
+    iban: 'Номер счёта IBAN', payment_card: 'Номер банковской карты',
+    redacted_marker: 'Метка скрытого секрета [REDACTED]', known_secret: 'Ключ AI-провайдера',
+  };
+  const SOURCES = {
+    incoming_message: 'Входящее сообщение', chat_history: 'История чата', quoted_message: 'Цитируемое сообщение',
+    instructions: 'Инструкции автоответчика', owner_name: 'Имя владельца', active_status: 'Ваш статус',
+    prompt: 'Ваш запрос', conversation_history: 'История диалога', tool_output: 'Результат инструмента',
+    tool_arguments: 'Аргументы инструмента', tool_schema: 'Описание инструментов', system_context: 'Системный контекст',
+  };
+  const SETTINGS_SOURCES = new Set(['instructions', 'owner_name', 'active_status']);
+  const HISTORY_SOURCES = new Set(['chat_history', 'conversation_history', 'quoted_message']);
+
+  function sensitiveHint(sources) {
+    if (sources.some((source) => SETTINGS_SOURCES.has(source))) {
+      return 'Уберите эти данные из настроек Telegram-ассистента и дождитесь нового сообщения.';
+    }
+    if (sources.some((source) => HISTORY_SOURCES.has(source))) {
+      return 'Данные остались в переписке. Удалите это сообщение или начните новый диалог, затем повторите запрос.';
+    }
+    return 'Уберите эти данные из запроса и повторите его. Найденные значения не сохраняются и здесь не показываются.';
+  }
+
+  function outcomeOf(data) {
+    if (Object.hasOwn(OUTCOMES, data.outcome)) return data.outcome;
+    return data.status === 'failed' ? 'failed' : data.status === 'completed' ? 'completed' : 'unknown';
+  }
+
+  function chips(target, values, labels) {
+    target.replaceChildren(...items(values, 20).filter((value) => Object.hasOwn(labels, value))
+      .map((value) => element('li', labels[value], 'chip')));
+    return target.children.length;
+  }
+
+  function providerCalledText(value) {
+    return value === true ? 'Отправлен провайдеру'
+      : value === false ? 'Не отправлялся — остановлен локально' : 'Не указано';
+  }
+
+  function renderRun(data) {
+    const outcome = outcomeOf(data);
+    const [label, tone] = OUTCOMES[outcome];
+    const status = byId('run-status');
+    status.textContent = label;
+    status.className = `pill pill-${tone}`;
+    byId('run-channel').textContent = text(data.channel, 80) || 'AI';
+    const chat = text(data.chat_title, 200);
+    byId('run-chat').textContent = chat ? `Чат: ${chat}` : '';
+    byId('run-chat').hidden = !chat;
+    byId('run-provider').textContent = text(data.provider, 160) || 'Не указан';
+    byId('run-provider-called').textContent = providerCalledText(data.provider_called);
+
+    const error = data.error && typeof data.error === 'object' ? data.error : null;
+    byId('error-card').hidden = !error;
+    if (error) {
+      byId('error-code').textContent = text(error.code, 80) || 'AI_ERROR';
+      byId('error-notice').textContent = text(error.message, 500);
+      const found = chips(byId('sensitive-categories'), error.sensitive_categories, CATEGORIES);
+      const where = chips(byId('sensitive-sources'), error.sensitive_sources, SOURCES);
+      byId('sensitive-hint').textContent = sensitiveHint(items(error.sensitive_sources, 20));
+      byId('sensitive').hidden = !found && !where;
+    }
+
+    const note = OUTCOME_NOTES[outcome];
+    const showOutcome = Boolean(note) && !text(data.answer);
+    byId('outcome-card').hidden = !showOutcome;
+    if (showOutcome) {
+      byId('outcome-title').textContent = note[0];
+      byId('outcome-text').textContent = note[1];
+      const ownerNote = outcome === 'handoff' ? text(data.outcome_note, 2000) : '';
+      byId('outcome-note').textContent = ownerNote;
+      byId('outcome-note').hidden = !ownerNote;
+    }
+  }
+
   function stepLabel(step) {
     return text(step.label, 300) || ({ web_search: 'Поиск в интернете',
       read_chat_history: 'Чтение истории чата' })[step.kind] || 'Шаг ответа';
@@ -252,11 +344,13 @@
   }
 
   function renderTrace(data) {
+    renderRun(data);
     renderHeader(data);
     byId('duration').textContent = typeof data.duration_ms === 'number' && Number.isFinite(data.duration_ms) && data.duration_ms >= 0
       ? `${new Intl.NumberFormat('ru', { maximumFractionDigits: 1 }).format(data.duration_ms / 1000)} с`
       : 'Время не указано';
     byId('model').textContent = text(data.model, 160) || 'Модель не указана';
+    byId('usage').textContent = data.usage && typeof data.usage === 'object' ? usageText(data.usage) : 'Не указано';
     const steps = byId('steps');
     steps.replaceChildren();
     for (const step of items(data.steps, 100)) {
@@ -288,7 +382,7 @@
     if (!steps.children.length) steps.append(element('li', 'Шаги этого ответа не сохранены.', 'empty secondary'));
     const count = data.history_message_count;
     byId('history-count').textContent = Number.isSafeInteger(count) && count >= 0
-      ? `Сообщений истории в контексте: ${count}`
+      ? `Сообщений в контексте: ${count}`
       : 'Число сообщений истории не сохранено для этого ответа.';
     const memory = byId('memory-facts');
     memory.replaceChildren();
@@ -306,7 +400,8 @@
     const stepCount = steps.querySelectorAll('.step-button').length;
     byId('summary-title').textContent = sources.length
       ? `Проверил ${sources.length} ${plural(sources.length, 'источник', 'источника', 'источников')}`
-      : stepCount ? `${stepCount} ${plural(stepCount, 'шаг', 'шага', 'шагов')}` : 'Ответил без поиска';
+      : stepCount ? `${stepCount} ${plural(stepCount, 'шаг', 'шага', 'шагов')}`
+        : text(data.answer) ? 'Ответил без поиска' : 'Шаги запуска';
     answerText = text(data.answer, 20000);
     renderAnswer(byId('answer'), answerText);
     byId('answer').hidden = !answerText;
@@ -329,25 +424,43 @@
 
   function usageText(run) {
     const amountLabel = run.budget_kind === 'reserved_estimate' ? 'Резерв по оценке, USD' : 'Учтено в бюджете, USD (включая резерв)';
-    return `Токены по записи: вход ${run.input_tokens ?? '—'}, выход ${run.output_tokens ?? '—'} · ${amountLabel}: ${run.budget_amount ?? '—'}`;
+    const count = (value) => Number.isSafeInteger(value) && value >= 0 ? String(value) : '—';
+    const amount = typeof run.budget_amount === 'string' && /^\d{1,20}(?:\.\d{1,12})?$/.test(run.budget_amount) ? run.budget_amount : '—';
+    if (count(run.input_tokens) === '—' && count(run.output_tokens) === '—' && amount === '—') return 'Расход не записан';
+    return `Токены по записи: вход ${count(run.input_tokens)}, выход ${count(run.output_tokens)} · ${amountLabel}: ${amount}`;
+  }
+
+  function journalOutcome(run) {
+    if (run.error_code === 'SENSITIVE_DATA_BLOCKED') return 'blocked';
+    if (run.error_code) return 'failed';
+    return ({ completed: 'completed', failed: 'failed', cancelled: 'cancelled', running: 'running' })[run.status] || 'unknown';
   }
 
   function renderSessions(page) {
     const list = byId('sessions-list');
     list.replaceChildren();
-    for (const run of page.items) {
+    for (const run of items(page.items, 50)) {
+      const id = run && parseRunId(`run__${run.run_id}`);
+      if (!id) continue;
       const item = element('li');
-      const open = element('button', `${run.channel} · ${run.conversation_id.slice(0, 8)} · ${run.provider} / ${run.model}`, 'sources-pill');
-      const canOpen = run.status === 'completed' && !!parseRunId(`run__${run.run_id}`);
-      open.disabled = !canOpen;
+      const open = element('button', undefined, 'journal-entry');
+      open.type = 'button';
+      const [label, tone] = OUTCOMES[journalOutcome(run)];
+      const head = element('span', undefined, 'run-head');
+      head.append(element('span', text(run.channel, 80) || 'AI', 'run-channel'), element('span', label, `pill pill-${tone}`));
+      const errorCode = text(run.error_code, 80);
+      if (errorCode) head.append(element('code', errorCode, 'pill pill-danger'));
+      const created = new Date(run.created_at);
+      open.append(head,
+        element('span', `${text(run.provider, 160) || '—'} / ${text(run.model, 160) || '—'}`, 'journal-model'),
+        element('span', Number.isNaN(created.getTime()) ? 'Время не указано' : created.toLocaleString('ru'), 'journal-meta secondary'),
+        element('span', usageText(run), 'journal-meta secondary'));
       open.addEventListener('click', () => {
-        runId = run.run_id;
+        runId = id;
         fromJournal = true;
         load();
       });
-      item.append(open, element('p', `${new Date(run.created_at).toLocaleString('ru')} · ${run.status}`),
-        element('p', usageText(run), 'secondary'));
-      if (!canOpen) item.append(element('p', 'Доступна только статистика.', 'secondary'));
+      item.append(open);
       list.append(item);
     }
     if (!list.children.length) list.append(element('li', 'Сохранённых сеансов пока нет.'));
@@ -372,7 +485,7 @@
     byId('sessions').hidden = true;
     byId('trace').hidden = true;
     byId('back-sessions').hidden = !runId || runId === 'invalid';
-    byId('page-title').textContent = runId ? 'Как я ответил' : 'Журнал сеансов ИИ';
+    byId('page-title').textContent = runId ? 'Как я ответил' : 'Журнал запусков ИИ';
     byId('error').hidden = true;
     byId('loading').hidden = false;
     const controller = new AbortController();
@@ -407,7 +520,7 @@
           return;
         }
         if (fromJournal) {
-          showError('Доступна только статистика', 'Для этого сеанса нет доступной карточки ответа.');
+          showError('Карточка недоступна', 'Источник этого запуска удалён, изменён или больше не привязан к боту.');
           return;
         }
         showError('Ответ не найден', 'Проверьте, что открыли ссылку из своего чата с ботом.');
@@ -427,7 +540,6 @@
         || !Array.isArray(data.steps) || !Array.isArray(data.sources) || !Array.isArray(data.memory_facts)) {
         throw new Error('Invalid trace');
       }
-      byId('usage').textContent = data.usage ? usageText(data.usage) : '';
       renderTrace(data);
       recordDiagnostic(`Загружено: шагов ${data.steps.length}, источников ${data.sources.length}`);
     } catch {
@@ -502,7 +614,7 @@
     load();
   }
   applyTheme();
-  recordDiagnostic('Сборка journal-v1');
+  recordDiagnostic('Сборка trace-v2');
   const sdk = byId('telegram-sdk');
   byId('loading').textContent = 'Подключаю Telegram…';
   if (window.Telegram?.WebApp) {

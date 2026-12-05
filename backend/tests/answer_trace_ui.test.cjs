@@ -207,7 +207,7 @@ test('diagnostics snapshot exposes only allowlisted launch fields', {
   await page.getByText('Диагностика запуска', { exact: true }).click({ timeout: 1000 });
   const output = await log.innerText();
   assert.doesNotMatch(output, /SECRET/);
-  assert.match(output, /^\+\d+ мс · Сборка journal-v1/m);
+  assert.match(output, /^\+\d+ мс · Сборка trace-v2/m);
   assert.match(output, /SDK: да; платформа: unknown; версия: неизвестна/);
   assert.ok(output.includes(`initData: есть; длина ${initData.length}`));
   assert.ok(output.includes(`Подписанный start_param: строка; длина 41; UUID ${runId}`));
@@ -265,8 +265,8 @@ test('renders all backend-bounded memory facts and aggregate sources', async t =
 
 test('static entry uses absolute asset paths and accessible markup', async () => {
   const html = await readFile(join(assetRoot, 'index.html'), 'utf8');
-  assert.match(html, /src="\/telegram\/answer-trace\/app\.js\?v=journal-v1"/);
-  assert.match(html, /href="\/telegram\/answer-trace\/style\.css\?v=journal-v1"/);
+  assert.match(html, /src="\/telegram\/answer-trace\/app\.js\?v=trace-v2"/);
+  assert.match(html, /href="\/telegram\/answer-trace\/style\.css\?v=trace-v2"/);
   assert.match(html, /<dialog[^>]+aria-labelledby=/);
   assert.match(html, /name="referrer" content="no-referrer"/);
 });
@@ -356,7 +356,8 @@ test('default journal pages through sessions and returns from a detail link', as
   const entry = { run_id: runId, conversation_id: runId, channel: 'Telegram', status: 'completed',
     provider: 'claude', model: '<script>literal</script>', input_tokens: 0, output_tokens: null,
     budget_amount: '0.00123456', created_at: '2026-01-01T01:00:00Z' };
-  const failed = { ...entry, status: 'failed', budget_kind: 'reserved_estimate', output_tokens: null };
+  const failed = { ...entry, status: 'failed', budget_kind: 'reserved_estimate', output_tokens: null,
+    error_code: 'SENSITIVE_DATA_BLOCKED', provider_called: false };
   const data = { items: [entry, failed], next_cursor: runId };
   const { page, requests } = await openApp(t, { startParam: '', data });
   assert.match(await page.locator('#sessions').innerText(), /0.00123456/);
@@ -366,9 +367,14 @@ test('default journal pages through sessions and returns from a detail link', as
   await page.getByText('Сохранённых сеансов пока нет.').waitFor();
   await page.locator('#previous-page').click();
   const open = page.locator('#sessions-list button').first();
-  assert.ok(await page.locator('#sessions-list button').last().isDisabled());
+  // Every run opens, including failed and blocked ones; there is no statistics-only dead end.
+  assert.equal(await page.locator('#sessions-list button:disabled').count(), 0);
+  const blocked = page.locator('#sessions-list button').last();
+  assert.match(await blocked.innerText(), /Заблокирован локально/);
+  assert.match(await blocked.innerText(), /SENSITIVE_DATA_BLOCKED/);
+  assert.match(await open.innerText(), /Выполнен/);
   assert.match(await page.locator('#sessions').innerText(), /Резерв по оценке/);
-  assert.match(await page.locator('#sessions').innerText(), /Доступна только статистика/);
+  assert.doesNotMatch(await page.locator('#sessions').innerText(), /Доступна только статистика/);
   await page.route(`**/answer-trace/${runId}`, route => route.fulfill({ json: trace }));
   await open.click();
   await page.locator('#trace').waitFor();
@@ -473,5 +479,58 @@ test('start page shows question, quote and a safely rendered answer with sources
   assert.equal(await page.locator('#sources-popover').isVisible(), false);
   await page.locator('#summary-toggle').click();
   assert.equal(await page.locator('#steps').isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
+const blockedTrace = {
+  ...trace, steps: [], sources: [], memory_facts: [], answer: null, question: null,
+  status: 'failed', outcome: 'blocked', channel: 'Telegram Business', provider: 'openrouter',
+  provider_called: false, chat_title: '<b>Клиент</b>', history_message_count: 3,
+  usage: { input_tokens: null, output_tokens: null, budget_amount: null, budget_kind: null },
+  error: { code: 'SENSITIVE_DATA_BLOCKED', message: 'Отправка запроса провайдеру заблокирована.',
+    sensitive_categories: ['phone', '<img src=x>'], sensitive_sources: ['incoming_message', 'raw +77015551234'] },
+};
+
+test('blocked run explains the local stop with labeled categories and sources', async t => {
+  const { page, external, errors } = await openApp(t, { data: blockedTrace });
+  assert.equal(await page.locator('#run-status').innerText(), 'Заблокирован локально');
+  assert.equal(await page.locator('#run-channel').innerText(), 'Telegram Business');
+  assert.equal(await page.locator('#run-chat').innerText(), 'Чат: <b>Клиент</b>');
+  assert.equal(await page.locator('#run-provider').innerText(), 'openrouter');
+  assert.equal(await page.locator('#run-provider-called').innerText(), 'Не отправлялся — остановлен локально');
+  assert.equal(await page.locator('#error-code').innerText(), 'SENSITIVE_DATA_BLOCKED');
+  assert.deepEqual(await page.locator('#sensitive-categories li').allInnerTexts(), ['Номер телефона']);
+  assert.deepEqual(await page.locator('#sensitive-sources li').allInnerTexts(), ['Входящее сообщение']);
+  assert.match(await page.locator('#sensitive-hint').innerText(), /повторите/);
+  assert.equal(await page.locator('#outcome-card').isVisible(), false);
+  assert.equal(await page.locator('#answer').isVisible(), false);
+  const body = await page.locator('main').innerText();
+  assert.doesNotMatch(body, /77015551234|<img/);
+  assert.equal(await page.locator('#run-chat b, #sensitive img').count(), 0);
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+});
+
+test('handoff run shows the owner note in an outcome card without an answer', async t => {
+  const data = { ...blockedTrace, status: 'completed', outcome: 'handoff', provider_called: true, error: null,
+    outcome_note: 'Клиент просит перезвонить', question: 'Можно созвониться?' };
+  const { page, errors } = await openApp(t, { data });
+  assert.equal(await page.locator('#run-status').innerText(), 'Передан владельцу');
+  assert.equal(await page.locator('#run-provider-called').innerText(), 'Отправлен провайдеру');
+  assert.equal(await page.locator('#error-card').isVisible(), false);
+  assert.equal(await page.locator('#outcome-title').innerText(), 'Передан владельцу');
+  assert.equal(await page.locator('#outcome-note').innerText(), 'Клиент просит перезвонить');
+  assert.equal(await page.locator('#question').innerText(), 'Можно созвониться?');
+  assert.deepEqual(errors, []);
+});
+
+test('failed run opened from the journal shows the error card and unknown provider state', async t => {
+  const data = { ...blockedTrace, outcome: 'failed', provider_called: null,
+    error: { code: 'PROVIDER_RATE_LIMITED', message: 'AI-провайдер ограничил запросы.' } };
+  const { page, errors } = await openApp(t, { data });
+  assert.equal(await page.locator('#run-status').innerText(), 'Ошибка');
+  assert.equal(await page.locator('#run-provider-called').innerText(), 'Не указано');
+  assert.equal(await page.locator('#error-notice').innerText(), 'AI-провайдер ограничил запросы.');
+  assert.equal(await page.locator('#sensitive').isVisible(), false);
   assert.deepEqual(errors, []);
 });
