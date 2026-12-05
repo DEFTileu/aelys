@@ -518,14 +518,10 @@ async def test_certified_app_pair_requires_live_conversation_grants(trace_db):
     assert PRIVATE not in response.text
     async with sessions.begin() as session:
         (await session.get(AIConversation, chat.id)).tool_scope_json = {"scopes": []}
-    # Revoked grants uncertify the pair: metadata stays, text does not.
+    # Revoked grants hide the whole trace, as a missing run would.
     response = await client.get(f"{API}/{run.id}", headers=headers())
-    assert response.status_code == 200
-    assert (response.json()["question"], response.json()["answer"]) == (None, None)
+    assert response.status_code == 404
     assert "Certified reply" not in response.text and "User question" not in response.text
-    async with sessions.begin() as session:
-        (await session.get(AIConversation, chat.id)).deleted_at = AT
-    assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404
 
 
 async def test_journal_reservations_and_deleted_project(trace_db):

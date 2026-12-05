@@ -363,8 +363,7 @@ async def sessions(
 async def _app_origin(db: AsyncSession, run: AIRun, chat: AIConversation) -> DeliveredAnswer | None:
     # Both app and Telegram can certify recallable pairs. Only ordinary app prompts
     # have empty source refs. Never fall back to another message in the conversation.
-    if (chat.deleted_at or chat.project_id or not run.prompt_message_id or not run.recallable_reply_id
-            or not set(run.tool_scope_json.get("scopes", [])) <= set(chat.tool_scope_json.get("scopes", []))):
+    if chat.deleted_at or chat.project_id or not run.prompt_message_id or not run.recallable_reply_id:
         return None
     ids = {run.prompt_message_id, run.recallable_reply_id}
     if await recallable_message_ids(db, run.owner_id, chat.id, ids) != ids:
@@ -410,6 +409,10 @@ async def answer_trace(
                 or guest.caller_telegram_id != integration.owner_telegram_id):
             raise missing
     else:
+        # A live chat whose grants no longer cover the run hides the whole trace.
+        if chat.deleted_at is None and not set(run.tool_scope_json.get("scopes", [])) <= set(
+                chat.tool_scope_json.get("scopes", [])):
+            raise missing
         delivered = await delivered_origin(db, integration, run, chat)
         if not delivered and chat.deleted_at is None:
             delivered = await _app_origin(db, run, chat)
