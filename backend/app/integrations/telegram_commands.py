@@ -35,7 +35,11 @@ from .telegram_models import (
     TelegramIntegration,
 )
 from .telegram_personal import authorize
-from .telegram_trace_steps import record_run_failed, record_run_started
+from .telegram_trace_steps import (
+    record_run_completed,
+    record_run_failed,
+    record_run_started,
+)
 
 _SYSTEM = (
     "You write a short factual explanation for the owner's Telegram conversation. "
@@ -189,6 +193,11 @@ async def _publish(db: AsyncSession, item: TelegramIntegration, job: TelegramBus
         .execution_options(synchronize_session=False))
     if changed.scalar_one_or_none() is None:
         raise service.error(409, "COMMAND_STALE", "Command changed during edit")
+    if job.run_id:
+        # The run completes in the same commit that publishes its answer, never before.
+        await db.execute(update(AIRun).where(AIRun.id == job.run_id, AIRun.status == "running")
+                         .values(status="completed", completed_at=now()))
+        await record_run_completed(db, job.run_id, "reply", provider_called=True)
     await db.commit()
 
 
@@ -253,8 +262,6 @@ async def _process(job_id: str) -> None:
             run.cost_estimate = result.usage.estimated_cost
             run.token_counts = {"input": result.usage.usage.input_tokens, "output": result.usage.usage.output_tokens}
             run.model = result.model
-            run.status = "completed"
-            run.completed_at = now()
             await db.commit()
             if result.usage.estimated_cost > routing.request_budget:
                 raise service.error(409, "BUDGET_EXCEEDED", "AI budget exhausted")

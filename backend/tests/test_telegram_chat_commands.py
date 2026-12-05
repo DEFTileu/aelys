@@ -140,18 +140,27 @@ async def test_search_requires_actual_search_evidence_and_adds_sources(setup, mo
     url = fake.edits[0][2]["reply_markup"]["inline_keyboard"][0][0]["url"]
     card = await delivered_card(client, url, token=TOKEN, user_id=OWNER)
     assert card["sources"] == [{"url": result.response.sources[0], "title": ""}]
+    assert (card["status"], card["outcome"], card["provider_called"], card["error"]) == ("completed", "reply", True, None)
     await ingest(sessions, integration_id, message(4, "new text", kind="edited_business_message", message_id=21, sender=OWNER), fake)
     await delivered_card(client, url, token=TOKEN, user_id=OWNER, status=404)
 
 
 async def test_search_without_evidence_only_notifies_owner_and_accounts_usage(setup, monkeypatch):
+    from app.core.models import AIRunEvent
     _, sessions, fake, integration_id, _, _ = await configured(setup, monkeypatch)
     await ingest(sessions, integration_id, command_update('/search Proxmox'), fake)
     await run_command(integration_id)
     assert fake.sent and all(row[0] == OWNER for row in fake.sent)
-    assert (await jobs(sessions))[0].state == 'failed'
+    job = (await jobs(sessions))[0]
+    assert (job.state, job.error_code) == ('failed', 'SEARCH_UNAVAILABLE')
     async with sessions() as db:
-        assert (await db.execute(select(AIRun))).scalar_one().cost_estimate == Decimal('0.01')
+        run = (await db.execute(select(AIRun))).scalar_one()
+        kinds = [(row.event_type, row.payload) for row in await db.scalars(
+            select(AIRunEvent).where(AIRunEvent.run_id == run.id).order_by(AIRunEvent.sequence))]
+    # The provider answered and charged, but the run never completed.
+    assert (run.status, run.cost_estimate, run.token_counts) == ('failed', Decimal('0.01'), {'input': 20, 'output': 15})
+    assert [kind for kind, _ in kinds] == ['ai.run.started', 'ai.run.failed']
+    assert kinds[-1][1] == {'code': 'SEARCH_UNAVAILABLE', 'provider_called': True}
 
 
 async def test_locally_rejected_search_records_no_provider_call(setup, monkeypatch):
