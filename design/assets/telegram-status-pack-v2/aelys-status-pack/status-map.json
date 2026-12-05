@@ -1,0 +1,26 @@
+{
+  "scope": "personal_owner_dialogue",
+  "deployed": false,
+  "tools": {
+    "web_search": "searching",
+    "list_tasks": "reading",
+    "read_note": "reading",
+    "search_notes": "reading",
+    "read_calendar": "reading",
+    "create_task": "working",
+    "create_note": "working",
+    "update_task": "working",
+    "complete_task": "working",
+    "create_event": "working",
+    "create_reminder": "working",
+    "remember": "memory",
+    "forget": "memory"
+  },
+  "stages": {
+    "await_model": "thinking",
+    "response_text_delta": "typing",
+    "transcribe_audio": "voice",
+    "read_media": "file"
+  },
+  "terminal_behavior": "Replace progress with the actual reply or specific failure explanation."
+}

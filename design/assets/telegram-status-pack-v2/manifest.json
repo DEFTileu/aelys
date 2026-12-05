@@ -1,0 +1,146 @@
+[
+  {
+    "state": "thinking",
+    "label": "Думаю",
+    "emoji": "🤔",
+    "variant": "adaptive",
+    "file": "adaptive/thinking.tgs",
+    "bytes": 4276,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "typing",
+    "label": "Пишу ответ",
+    "emoji": "✍️",
+    "variant": "adaptive",
+    "file": "adaptive/typing.tgs",
+    "bytes": 3422,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "searching",
+    "label": "Ищу в интернете",
+    "emoji": "🔍",
+    "variant": "adaptive",
+    "file": "adaptive/searching.tgs",
+    "bytes": 2374,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "reading",
+    "label": "Читаю данные",
+    "emoji": "📖",
+    "variant": "adaptive",
+    "file": "adaptive/reading.tgs",
+    "bytes": 3361,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "working",
+    "label": "Выполняю действие",
+    "emoji": "⚙️",
+    "variant": "adaptive",
+    "file": "adaptive/working.tgs",
+    "bytes": 3064,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "memory",
+    "label": "Обновляю память",
+    "emoji": "🧠",
+    "variant": "adaptive",
+    "file": "adaptive/memory.tgs",
+    "bytes": 4383,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "voice",
+    "label": "Распознаю голос",
+    "emoji": "🎙️",
+    "variant": "adaptive",
+    "file": "adaptive/voice.tgs",
+    "bytes": 3445,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "file",
+    "label": "Разбираю файл",
+    "emoji": "📄",
+    "variant": "adaptive",
+    "file": "adaptive/file.tgs",
+    "bytes": 3417,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "thinking",
+    "label": "Думаю",
+    "emoji": "🤔",
+    "variant": "violet",
+    "file": "violet/thinking.tgs",
+    "bytes": 4332,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "typing",
+    "label": "Пишу ответ",
+    "emoji": "✍️",
+    "variant": "violet",
+    "file": "violet/typing.tgs",
+    "bytes": 3477,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "searching",
+    "label": "Ищу в интернете",
+    "emoji": "🔍",
+    "variant": "violet",
+    "file": "violet/searching.tgs",
+    "bytes": 2430,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "reading",
+    "label": "Читаю данные",
+    "emoji": "📖",
+    "variant": "violet",
+    "file": "violet/reading.tgs",
+    "bytes": 3419,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "working",
+    "label": "Выполняю действие",
+    "emoji": "⚙️",
+    "variant": "violet",
+    "file": "violet/working.tgs",
+    "bytes": 3119,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "memory",
+    "label": "Обновляю память",
+    "emoji": "🧠",
+    "variant": "violet",
+    "file": "violet/memory.tgs",
+    "bytes": 4438,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "voice",
+    "label": "Распознаю голос",
+    "emoji": "🎙️",
+    "variant": "violet",
+    "file": "violet/voice.tgs",
+    "bytes": 3500,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "file",
+    "label": "Разбираю файл",
+    "emoji": "📄",
+    "variant": "violet",
+    "file": "violet/file.tgs",
+    "bytes": 3485,
+    "custom_emoji_id": null
+  }
+]

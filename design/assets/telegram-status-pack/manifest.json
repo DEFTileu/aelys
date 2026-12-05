@@ -1,0 +1,146 @@
+[
+  {
+    "state": "idle",
+    "label": "Ready",
+    "emoji": "🙂",
+    "variant": "adaptive",
+    "file": "adaptive/idle.tgs",
+    "bytes": 2025,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "thinking",
+    "label": "Thinking",
+    "emoji": "🤔",
+    "variant": "adaptive",
+    "file": "adaptive/thinking.tgs",
+    "bytes": 4276,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "typing",
+    "label": "Writing",
+    "emoji": "✍️",
+    "variant": "adaptive",
+    "file": "adaptive/typing.tgs",
+    "bytes": 3422,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "searching",
+    "label": "Searching",
+    "emoji": "🔍",
+    "variant": "adaptive",
+    "file": "adaptive/searching.tgs",
+    "bytes": 2374,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "working",
+    "label": "Working",
+    "emoji": "⚙️",
+    "variant": "adaptive",
+    "file": "adaptive/working.tgs",
+    "bytes": 3840,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "done",
+    "label": "Done",
+    "emoji": "✅",
+    "variant": "adaptive",
+    "file": "adaptive/done.tgs",
+    "bytes": 2340,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "error",
+    "label": "Needs attention",
+    "emoji": "⚠️",
+    "variant": "adaptive",
+    "file": "adaptive/error.tgs",
+    "bytes": 1891,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "waiting",
+    "label": "Waiting",
+    "emoji": "⏳",
+    "variant": "adaptive",
+    "file": "adaptive/waiting.tgs",
+    "bytes": 3447,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "idle",
+    "label": "Ready",
+    "emoji": "🙂",
+    "variant": "violet",
+    "file": "violet/idle.tgs",
+    "bytes": 2048,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "thinking",
+    "label": "Thinking",
+    "emoji": "🤔",
+    "variant": "violet",
+    "file": "violet/thinking.tgs",
+    "bytes": 4332,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "typing",
+    "label": "Writing",
+    "emoji": "✍️",
+    "variant": "violet",
+    "file": "violet/typing.tgs",
+    "bytes": 3477,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "searching",
+    "label": "Searching",
+    "emoji": "🔍",
+    "variant": "violet",
+    "file": "violet/searching.tgs",
+    "bytes": 2430,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "working",
+    "label": "Working",
+    "emoji": "⚙️",
+    "variant": "violet",
+    "file": "violet/working.tgs",
+    "bytes": 3894,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "done",
+    "label": "Done",
+    "emoji": "✅",
+    "variant": "violet",
+    "file": "violet/done.tgs",
+    "bytes": 2394,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "error",
+    "label": "Needs attention",
+    "emoji": "⚠️",
+    "variant": "violet",
+    "file": "violet/error.tgs",
+    "bytes": 1916,
+    "custom_emoji_id": null
+  },
+  {
+    "state": "waiting",
+    "label": "Waiting",
+    "emoji": "⏳",
+    "variant": "violet",
+    "file": "violet/waiting.tgs",
+    "bytes": 3503,
+    "custom_emoji_id": null
+  }
+]

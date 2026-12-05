@@ -1,0 +1,8 @@
+{
+  "assets": 16,
+  "fps": 60,
+  "duration_seconds": 3.0,
+  "max_tgs_bytes": 4332,
+  "rendered_frames": 960,
+  "telegram_upload_tested": false
+}
