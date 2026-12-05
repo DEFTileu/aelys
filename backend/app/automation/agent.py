@@ -49,6 +49,7 @@ from app.core.models import (
     uid,
 )
 from app.integrations.telegram_models import TelegramIntegration
+from app.integrations.telegram_trace_steps import tool_step_recorder
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -223,12 +224,13 @@ async def run_agent(
                 PermissionContext(actor=context.actor, scopes=scopes, policy_id=context.policy_id),
                 parse_call=ai_api._tool_call,
                 on_usage=account,
+                on_event=tool_step_recorder(db, run.id) if action.args.delivery == "telegram" else None,
                 check_grants=check_grants,
                 max_steps=4 if scopes else 1,
             )
         if result.followup_pending or not result.text.strip():
             raise ToolValidationError("Agent did not return a text reply")
-        run.status, run.completed_at = "completed", now()
+        run.status, run.completed_at, run.model = "completed", now(), result.model
         # Start the completion transaction before the SQLite savepoint.
         await db.flush()
         await check_grants()

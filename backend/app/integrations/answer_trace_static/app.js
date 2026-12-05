@@ -8,6 +8,9 @@
   let returnFocus = null;
   let fetching = false;
   let runId;
+  const pageCursors = [null];
+  let nextCursor = null;
+  let fromJournal = false;
   let answerText = '';
   const diagnostics = byId('diagnostics');
   const diagnosticsLog = byId('diagnostics-log');
@@ -55,7 +58,7 @@
     // Select by launch precedence before validating the UUID. Only the server verifies access.
     const selected = candidates.find(([, value]) => value);
     recordDiagnostic(`Источник: ${selected?.[0] ?? 'отсутствует'}`);
-    return parseRunId(selected?.[1]);
+    return selected ? parseRunId(selected[1]) || 'invalid' : null;
   }
 
   function clearLaunchCopies() {
@@ -324,9 +327,52 @@
     showError('Не удалось загрузить шаги', 'Проверьте подключение к интернету и повторите попытку.', true);
   }
 
+  function usageText(run) {
+    const amountLabel = run.budget_kind === 'reserved_estimate' ? 'Резерв по оценке, USD' : 'Учтено в бюджете, USD (включая резерв)';
+    return `Токены по записи: вход ${run.input_tokens ?? '—'}, выход ${run.output_tokens ?? '—'} · ${amountLabel}: ${run.budget_amount ?? '—'}`;
+  }
+
+  function renderSessions(page) {
+    const list = byId('sessions-list');
+    list.replaceChildren();
+    for (const run of page.items) {
+      const item = element('li');
+      const open = element('button', `${run.channel} · ${run.conversation_id.slice(0, 8)} · ${run.provider} / ${run.model}`, 'sources-pill');
+      const canOpen = run.status === 'completed' && !!parseRunId(`run__${run.run_id}`);
+      open.disabled = !canOpen;
+      open.addEventListener('click', () => {
+        runId = run.run_id;
+        fromJournal = true;
+        load();
+      });
+      item.append(open, element('p', `${new Date(run.created_at).toLocaleString('ru')} · ${run.status}`),
+        element('p', usageText(run), 'secondary'));
+      if (!canOpen) item.append(element('p', 'Доступна только статистика.', 'secondary'));
+      list.append(item);
+    }
+    if (!list.children.length) list.append(element('li', 'Сохранённых сеансов пока нет.'));
+    nextCursor = page.next_cursor;
+    byId('previous-page').hidden = pageCursors.length === 1;
+    byId('next-page').hidden = !nextCursor;
+    byId('sessions').hidden = false;
+  }
+
+  byId('back-sessions').addEventListener('click', () => {
+    if (fetching) return;
+    runId = null;
+    fromJournal = false;
+    load();
+  });
+  byId('next-page').addEventListener('click', () => { pageCursors.push(nextCursor); load(); });
+  byId('previous-page').addEventListener('click', () => { pageCursors.pop(); load(); });
+
   async function load() {
     if (fetching) return;
     fetching = true;
+    byId('sessions').hidden = true;
+    byId('trace').hidden = true;
+    byId('back-sessions').hidden = !runId || runId === 'invalid';
+    byId('page-title').textContent = runId ? 'Как я ответил' : 'Журнал сеансов ИИ';
     byId('error').hidden = true;
     byId('loading').hidden = false;
     const controller = new AbortController();
@@ -338,12 +384,14 @@
         showError('Откройте из Telegram', 'Откройте ссылку под ответом бота в Telegram.');
         return;
       }
-      if (!runId) {
+      if (runId === 'invalid') {
         showError('Нет ссылки на ответ', 'Откройте ссылку под конкретным ответом бота в Telegram.');
         return;
       }
       recordDiagnostic('Запрос отправлен');
-      const response = await fetch(`/api/v1/telegram/answer-trace/${runId}`, {
+      const cursor = pageCursors.at(-1);
+      const route = runId || ('sessions' + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''));
+      const response = await fetch(`/api/v1/telegram/answer-trace/${route}`, {
         method: 'GET', headers: { Authorization: `tma ${initData}`, Accept: 'application/json' },
         cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal,
       });
@@ -353,6 +401,15 @@
         return;
       }
       if (response.status === 404) {
+        if (!runId && cursor) {
+          pageCursors.splice(1);
+          showError('Страница журнала изменилась', 'Обновите журнал, чтобы увидеть последние сеансы.', true);
+          return;
+        }
+        if (fromJournal) {
+          showError('Доступна только статистика', 'Для этого сеанса нет доступной карточки ответа.');
+          return;
+        }
         showError('Ответ не найден', 'Проверьте, что открыли ссылку из своего чата с ботом.');
         return;
       }
@@ -362,10 +419,15 @@
       }
       readingResponse = true;
       const data = await response.json();
+      if (!runId) {
+        renderSessions(data);
+        return;
+      }
       if (!data || typeof data !== 'object' || typeof data.run_id !== 'string' || data.run_id.toLowerCase() !== runId.toLowerCase()
         || !Array.isArray(data.steps) || !Array.isArray(data.sources) || !Array.isArray(data.memory_facts)) {
         throw new Error('Invalid trace');
       }
+      byId('usage').textContent = data.usage ? usageText(data.usage) : '';
       renderTrace(data);
       recordDiagnostic(`Загружено: шагов ${data.steps.length}, источников ${data.sources.length}`);
     } catch {
@@ -436,11 +498,11 @@
     applyTheme();
     telegram.ready();
     telegram.expand();
-    byId('loading').textContent = 'Загружаю шаги ответа…';
+    byId('loading').textContent = runId ? 'Загружаю шаги ответа…' : 'Загружаю журнал…';
     load();
   }
   applyTheme();
-  recordDiagnostic('Сборка design-v3');
+  recordDiagnostic('Сборка journal-v1');
   const sdk = byId('telegram-sdk');
   byId('loading').textContent = 'Подключаю Telegram…';
   if (window.Telegram?.WebApp) {

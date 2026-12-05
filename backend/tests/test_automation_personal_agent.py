@@ -442,6 +442,7 @@ async def test_native_telegram_mention_goes_to_owner_agent_as_fenced_evidence(au
     transport.get_webhook_info.return_value = {}
     transport.get_me.return_value = {"id": 17, "username": "kite_bot"}
     transport.get_updates.return_value = [update, dict(update, update_id=5)]
+    transport.send_message.return_value = {"message_id": 12}
     if username == "@owner":
         from app.integrations.telegram_transport import TelegramError
         from fastapi import HTTPException
@@ -462,7 +463,14 @@ async def test_native_telegram_mention_goes_to_owner_agent_as_fenced_evidence(au
         assert {"kind": "isolated_input"} in answer.source_refs_json
     await deliver_agent_replies(integration_id)
     await deliver_agent_replies(integration_id)
-    transport.send_message.assert_awaited_once_with(31, "The contact asked about the kite.")
+    transport.send_message.assert_awaited_once()
+    delivered = transport.send_message.await_args
+    assert delivered.args == (31, "The contact asked about the kite.\n\nКак я ответил")
+    from test_telegram_answer_trace import delivered_card
+    card = await delivered_card(client, delivered.kwargs["entities"][-1]["url"], token="synthetic-bot-token", user_id=31)
+    assert card["answer"] == answer.content
+    assert card["question"] == instruction.content
+    assert "Did the kite arrive?" not in str(card)
 
 
 async def test_scheduled_calendar_grant_discovers_free_time(automation_client, monkeypatch):

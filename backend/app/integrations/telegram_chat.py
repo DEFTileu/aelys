@@ -233,6 +233,7 @@ async def send_chat(
     direction: Literal["owner", "outbound"] = "owner",
     edit_message_id: int | None = None,
     edit_source_version: int | None = None,
+    trace_markup: dict | None = None,
 ) -> TelegramBusinessMessage:
     editing = edit_message_id is not None
     authorize(item, editing=editing)
@@ -378,7 +379,8 @@ async def send_chat(
         try:
             reply_arguments: dict[str, Any] = {"reply_to_message_id":reply_to_message_id} if reply_to_message_id is not None else {}
             if edit_message_id is not None:
-                sent = await client.edit_message_text(chat_id, edit_message_id, body, business_connection_id=connection_id)
+                sent = await client.edit_message_text(chat_id, edit_message_id, body, business_connection_id=connection_id,
+                                                      reply_markup=trace_markup)
             else:
                 sent = await client.send_message(chat_id, body, business_connection_id=connection_id, **reply_arguments)
             if (

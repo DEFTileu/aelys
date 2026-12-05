@@ -10,7 +10,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
@@ -66,7 +65,11 @@ from app.core.models import (
 )
 from sqlalchemy import and_, func, or_, select
 
-from .telegram_answer_format import TEXT_LIMIT, presented_answer_message
+from .telegram_answer_format import (
+    TEXT_LIMIT,
+    answer_trace_url,
+    presented_answer_message,
+)
 from .telegram_command_errors import error_code, personal_failure_notice, safe_code
 from .telegram_models import TelegramIntegration, TelegramPersonalJob
 from .telegram_personal import TELEGRAM_DEFAULT_SOURCES, authorize
@@ -140,10 +143,7 @@ async def _send_owner(
             return
         authorize(item, 'telegram.notify_owner', external=True)
         token, chat_id = decrypt_secret(item.encrypted_token), item.owner_telegram_id
-        trace_url = (
-            f'https://t.me/{item.bot_username}?startapp=run__{answer_run_id}'
-            if answer_run_id is not None and re.fullmatch(r'[A-Za-z0-9_]{1,64}', item.bot_username or '') else None
-        )
+        trace_url = answer_trace_url(item.bot_username, answer_run_id)
     if answer_run_id is not None:
         chunks = [presented_answer_message(text, trace_url)]
     else:

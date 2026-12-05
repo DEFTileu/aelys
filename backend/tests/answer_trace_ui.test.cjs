@@ -207,7 +207,7 @@ test('diagnostics snapshot exposes only allowlisted launch fields', {
   await page.getByText('Диагностика запуска', { exact: true }).click({ timeout: 1000 });
   const output = await log.innerText();
   assert.doesNotMatch(output, /SECRET/);
-  assert.match(output, /^\+\d+ мс · Сборка design-v3/m);
+  assert.match(output, /^\+\d+ мс · Сборка journal-v1/m);
   assert.match(output, /SDK: да; платформа: unknown; версия: неизвестна/);
   assert.ok(output.includes(`initData: есть; длина ${initData.length}`));
   assert.ok(output.includes(`Подписанный start_param: строка; длина 41; UUID ${runId}`));
@@ -265,8 +265,8 @@ test('renders all backend-bounded memory facts and aggregate sources', async t =
 
 test('static entry uses absolute asset paths and accessible markup', async () => {
   const html = await readFile(join(assetRoot, 'index.html'), 'utf8');
-  assert.match(html, /src="\/telegram\/answer-trace\/app\.js\?v=design-v3"/);
-  assert.match(html, /href="\/telegram\/answer-trace\/style\.css\?v=design-v3"/);
+  assert.match(html, /src="\/telegram\/answer-trace\/app\.js\?v=journal-v1"/);
+  assert.match(html, /href="\/telegram\/answer-trace\/style\.css\?v=journal-v1"/);
   assert.match(html, /<dialog[^>]+aria-labelledby=/);
   assert.match(html, /name="referrer" content="no-referrer"/);
 });
@@ -345,11 +345,36 @@ for (const status of [401, 403, 404, 500]) {
 }
 
 test('missing Telegram authentication and invalid start parameters never fetch data', async t => {
-  for (const options of [{ telegram: false }, { startParam: 'run__../../secrets' }, { startParam: '' }]) {
+  for (const options of [{ telegram: false }, { startParam: 'run__../../secrets' }]) {
     const { page, requests } = await openApp(t, options);
     assert.equal(await page.locator('#error').isVisible(), true);
     assert.equal(requests.length, 0);
   }
+});
+
+test('default journal pages through sessions and returns from a detail link', async t => {
+  const entry = { run_id: runId, conversation_id: runId, channel: 'Telegram', status: 'completed',
+    provider: 'claude', model: '<script>literal</script>', input_tokens: 0, output_tokens: null,
+    budget_amount: '0.00123456', created_at: '2026-01-01T01:00:00Z' };
+  const failed = { ...entry, status: 'failed', budget_kind: 'reserved_estimate', output_tokens: null };
+  const data = { items: [entry, failed], next_cursor: runId };
+  const { page, requests } = await openApp(t, { startParam: '', data });
+  assert.match(await page.locator('#sessions').innerText(), /0.00123456/);
+  assert.equal(await page.locator('#sessions script').count(), 0);
+  await page.route('**/sessions?cursor=*', route => route.fulfill({ json: { items: [], next_cursor: null } }));
+  await page.locator('#next-page').click();
+  await page.getByText('Сохранённых сеансов пока нет.').waitFor();
+  await page.locator('#previous-page').click();
+  const open = page.locator('#sessions-list button').first();
+  assert.ok(await page.locator('#sessions-list button').last().isDisabled());
+  assert.match(await page.locator('#sessions').innerText(), /Резерв по оценке/);
+  assert.match(await page.locator('#sessions').innerText(), /Доступна только статистика/);
+  await page.route(`**/answer-trace/${runId}`, route => route.fulfill({ json: trace }));
+  await open.click();
+  await page.locator('#trace').waitFor();
+  await page.locator('#back-sessions').click();
+  await open.waitFor();
+  assert.ok(requests.every(request => request.headers.authorization.startsWith('tma ')));
 });
 
 test('URL start parameter fallback works without putting initData in the request URL', async t => {

@@ -57,6 +57,7 @@ class BusinessDecision:
     owner_note: str | None
     sticker: dict[str, str | None] | None = None
     error_code: str | None = None
+    run_id: str | None = None
 
 
 class _DecisionPayload(BaseModel):
@@ -306,7 +307,7 @@ async def generate_business_draft(
         if parsed.sticker is not None and parsed.sticker > len(stickers):
             raise TelegramAIError("AI_UNAVAILABLE")
         chosen = stickers[parsed.sticker - 1] if parsed.sticker is not None else None
-        return BusinessDecision(parsed.action, parsed.text, parsed.owner_note, chosen)
+        return BusinessDecision(parsed.action, parsed.text, parsed.owner_note, chosen, run_id=str(run_id) if parsed.action == "reply" else None)
     except TelegramAIError:
         raise
     except TimeoutError:

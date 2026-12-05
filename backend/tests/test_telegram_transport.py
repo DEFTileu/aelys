@@ -316,3 +316,22 @@ async def test_progress_edits_reject_oversize_utf16_and_empty_inline_id():
             await client.edit_inline_message_text("inline", "😀" * 2049)
         with pytest.raises(ValueError):
             await client.edit_inline_message_text("", "Ответ")
+
+
+async def test_business_answer_buttons_reach_telegram_on_text_edits_and_stickers():
+    from app.integrations.telegram_answer_format import answer_trace_url, trace_keyboard
+
+    requests = []
+    def handler(request):
+        requests.append((request.url.path.split("/")[-1], json.loads(request.content)))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 8}})
+
+    url = answer_trace_url("owner_bot", "6a202432-b3c8-4670-8a56-a257d6b92120")
+    markup = trace_keyboard(url)
+    async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+        await client.send_message(7, "😃", business_connection_id="bc", reply_markup=markup)
+        await client.edit_message_text(7, 8, "/ask\n\n😃", business_connection_id="bc", reply_markup=markup)
+        await client.send_sticker(7, "file", business_connection_id="bc", reply_markup=markup)
+    assert [method for method, _ in requests] == ["sendMessage", "editMessageText", "sendSticker"]
+    assert all(body["reply_markup"] == {"inline_keyboard": [[{"text": "Как я ответил", "url": url}]]}
+               and body["business_connection_id"] == "bc" for _, body in requests)

@@ -1,4 +1,4 @@
-"""Read-only, owner-authenticated provenance for completed personal Telegram runs."""
+"""Read-only, owner-authenticated provenance for Telegram provider answers."""
 from __future__ import annotations
 
 import hmac
@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl
 from uuid import UUID
 
 from app.ai.chat_history import HISTORY_TOOL, MAX_HISTORY_MESSAGES, history_event_query
+from app.ai.chat_history_tools import recallable_message_ids
 from app.ai.crypto import decrypt_secret
 from app.ai.memory import active_memory_versions
 from app.ai.memory_models import OwnerMemoryFact
@@ -21,15 +22,25 @@ from app.core.db import get_db
 from app.core.models import AIConversation, AIMessage, AIRun, AIRunEvent, now
 from app.domains.recurrence import utc
 from cryptography.exceptions import InvalidTag
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .telegram_models import TelegramGuestJob, TelegramIntegration, TelegramPersonalJob
-from .telegram_personal import authorize
+from .telegram_personal import TELEGRAM_DEFAULT_SOURCES, authorize
+from .telegram_run_journal import (
+    RunPage,
+    RunSummary,
+    journal_query,
+    safe_label,
+    summarize,
+)
+from .telegram_trace_origin import DeliveredAnswer, delivered_origin
+from .telegram_trace_steps import TOOL_LABELS
 
 PAGE = "/telegram/answer-trace"
 API_PREFIX = "/api/v1" + PAGE
@@ -42,24 +53,6 @@ MAX_STEP_SOURCES = 10
 MAX_MEMORY_REFS = 200
 MAX_QUESTION = 4000
 MAX_ANSWER = 20000
-TOOL_LABELS = {
-    "list_tasks": "Чтение задач",
-    "create_task": "Создание задачи",
-    "update_task": "Обновление задачи",
-    "complete_task": "Завершение задачи",
-    "search_notes": "Поиск заметок",
-    "read_note": "Чтение заметки",
-    "create_note": "Создание заметки",
-    "read_calendar": "Чтение календаря",
-    "find_free_time": "Поиск свободного времени",
-    "create_event": "Создание события",
-    "create_reminder": "Создание напоминания",
-    "search_knowledge": "Поиск по базе знаний",
-    "remember": "Сохранение факта",
-    "forget": "Удаление факта",
-    "web_search": "Поиск в интернете",
-    HISTORY_TOOL: "Чтение истории чата",
-}
 EVENT_TYPES = ("ai.run.started", "ai.run.completed", "ai.tool.requested", "ai.tool.result")
 
 
@@ -70,6 +63,8 @@ class _TraceRoute(APIRoute):
         async def handle(request: Request) -> Response:
             try:
                 return await handler(request)
+            except RequestValidationError:
+                raise _error(422, "VALIDATION_ERROR", "Invalid journal parameters") from None
             except HTTPException:
                 raise
             except Exception:  # noqa: BLE001 - do not serialize errors containing persisted payloads
@@ -106,6 +101,7 @@ class TraceMemoryFact(BaseModel):
 
 
 class AnswerTraceOut(BaseModel):
+    usage: RunSummary
     run_id: UUID
     duration_ms: int | None
     model: str
@@ -285,6 +281,51 @@ def _project_step(steps: dict[str, TraceStep], event: AIRunEvent) -> None:
                     step.label = f"{step.label} · сообщений: {count}"
 
 
+def _duration(run: AIRun) -> int | None:
+    return (
+        max(0, (utc(run.completed_at) - utc(run.started_at)) // _MILLISECOND)
+        if run.started_at is not None and run.completed_at is not None else None
+    )
+
+
+@router.get(f"{PAGE}/sessions", response_model=RunPage)
+async def sessions(
+    request: Request, db: Annotated[AsyncSession, Depends(get_db)],
+    cursor: Annotated[str | None, Query(min_length=1, max_length=36)] = None, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> RunPage:
+    integration = await _authenticate(request, db)
+    authorize(integration, "ai.personal.read")
+    query = journal_query(integration.owner_id)
+    if cursor:
+        boundary = (await db.execute(query.where(AIRun.id == cursor))).one_or_none()
+        if not boundary:
+            raise _error(404, "NOT_FOUND", "Session cursor not found")
+        query = query.where(tuple_(AIRun.created_at, AIRun.id) < (boundary[0].created_at, boundary[0].id))
+    started_model = select(AIRunEvent.payload["model"].as_string()).where(
+        AIRunEvent.run_id == AIRun.id, AIRunEvent.event_type == "ai.run.started",
+    ).order_by(AIRunEvent.sequence.desc()).limit(1).scalar_subquery()
+    page = query.add_columns(started_model).order_by(AIRun.created_at.desc(), AIRun.id.desc()).limit(limit + 1)
+    rows = (await db.execute(page)).all()
+    items = [summarize(run, chat, model) for run, chat, model in rows[:limit]]
+    return RunPage(items=items, next_cursor=items[-1].run_id if len(rows) > limit else None)
+
+
+async def _app_origin(db: AsyncSession, run: AIRun, chat: AIConversation) -> DeliveredAnswer | None:
+    # Both app and Telegram can certify recallable pairs. Only ordinary app prompts
+    # have empty source refs. Never fall back to another message in the conversation.
+    if (chat.deleted_at or chat.project_id or not run.prompt_message_id or not run.recallable_reply_id
+            or not set(run.tool_scope_json.get("scopes", [])) <= set(chat.tool_scope_json.get("scopes", []))):
+        return None
+    ids = {run.prompt_message_id, run.recallable_reply_id}
+    if await recallable_message_ids(db, run.owner_id, chat.id, ids) != ids:
+        return None
+    prompt = await db.get(AIMessage, run.prompt_message_id)
+    reply = await db.get(AIMessage, run.recallable_reply_id)
+    if prompt and reply and prompt.source_refs_json == []:
+        return DeliveredAnswer(prompt.content, reply.content, prompt.created_at)
+    return None
+
+
 @router.get(f"{PAGE}/{{run_id}}", response_model=AnswerTraceOut)
 async def answer_trace(
     run_id: str, request: Request, db: Annotated[AsyncSession, Depends(get_db)],
@@ -296,27 +337,41 @@ async def answer_trace(
     except ValueError:
         raise _error(404, "NOT_FOUND", "Answer trace not found") from None
 
-    job = TelegramPersonalJob
-    bound_job = select(job.id).where(
-        job.run_id == AIRun.id, job.conversation_id == AIRun.conversation_id,
-        job.owner_id == integration.owner_id, job.integration_id == integration.id,
-        job.state == "done", job.deleted_at.is_(None),
-    ).exists()
-    guest_job = TelegramGuestJob
-    bound_guest_job = select(guest_job.id).where(
-        guest_job.run_id == AIRun.id, guest_job.conversation_id == AIRun.conversation_id,
-        guest_job.owner_id == integration.owner_id, guest_job.integration_id == integration.id,
-        guest_job.caller_telegram_id == integration.owner_telegram_id,
-        guest_job.state == "done", guest_job.deleted_at.is_(None),
-    ).exists()
-    run = await db.scalar(select(AIRun).join(AIConversation, AIRun.conversation_id == AIConversation.id).where(
-        AIRun.id == str(parsed_run_id), AIRun.owner_id == integration.owner_id,
-        AIRun.status == "completed", AIRun.deleted_at.is_(None),
-        AIConversation.owner_id == integration.owner_id, AIConversation.deleted_at.is_(None),
-        or_(bound_job, bound_guest_job),
-    ))
-    if run is None:
-        raise _error(404, "NOT_FOUND", "Answer trace not found")
+    missing = _error(404, "NOT_FOUND", "Answer trace not found")
+    pair = (await db.execute(journal_query(integration.owner_id).where(
+        AIRun.id == str(parsed_run_id), AIRun.status == "completed",
+    ))).one_or_none()
+    if not pair:
+        raise missing
+    run, chat = pair
+    asked, guest, delivered = None, None, None
+    if chat.deleted_at is None:
+        job = TelegramPersonalJob
+        asked = await db.scalar(select(job).where(
+            job.run_id == run.id, job.conversation_id == chat.id,
+            job.owner_id == integration.owner_id, job.integration_id == integration.id,
+            job.state == "done", job.deleted_at.is_(None),
+            or_(and_(job.recipient_telegram_id.is_(None), job.recipient_bot_id.is_(None)),
+                and_(job.recipient_telegram_id == integration.owner_telegram_id, job.recipient_bot_id == integration.bot_id)),
+        ).limit(1))
+        if asked:
+            required = set(run.tool_scope_json.get("scopes", [])) & (TELEGRAM_DEFAULT_SOURCES | {"knowledge.read"})
+            if not required <= set(chat.tool_scope_json.get("scopes", [])):
+                raise missing
+        else:
+            guest_job = TelegramGuestJob
+            guest = await db.scalar(select(guest_job).where(
+                guest_job.run_id == run.id, guest_job.conversation_id == chat.id,
+                guest_job.owner_id == integration.owner_id, guest_job.integration_id == integration.id,
+                guest_job.caller_telegram_id == integration.owner_telegram_id,
+                guest_job.state == "done", guest_job.deleted_at.is_(None),
+            ).limit(1))
+    if not asked and not guest:
+        delivered = await delivered_origin(db, integration, run, chat)
+        if not delivered:
+            delivered = await _app_origin(db, run, chat)
+        if not delivered:
+            raise missing
 
     events = await db.stream_scalars(select(AIRunEvent).where(
         AIRunEvent.run_id == run.id, AIRunEvent.event_type.in_(EVENT_TYPES),
@@ -343,42 +398,37 @@ async def answer_trace(
         else:
             _project_step(steps, event)
 
+    if delivered and delivered.search_urls is not None:
+        steps["business-search"] = TraceStep(
+            id=run.id, kind="web_search", label=TOOL_LABELS["web_search"], status="completed",
+            query=delivered.question[:2000], sources=_sources([{"url": url} for url in delivered.search_urls]),
+        )
     sources: dict[str, TraceSource] = {}
     for step in steps.values():
         for source in step.sources:
             sources.setdefault(source.url, source)
-    duration_ms = (
-        max(0, (utc(run.completed_at) - utc(run.started_at)) // _MILLISECOND)
-        if run.started_at is not None and run.completed_at is not None else None
-    )
-    asked = await db.scalar(select(job).where(
-        job.run_id == run.id, job.conversation_id == run.conversation_id,
-        job.owner_id == integration.owner_id, job.integration_id == integration.id,
-        job.state == "done", job.deleted_at.is_(None),
-    ).limit(1))
-    # Guest Mode runs keep the owner's request in their own job table.
-    guest = None if asked else await db.scalar(select(guest_job).where(
-        guest_job.run_id == run.id, guest_job.conversation_id == run.conversation_id,
-        guest_job.owner_id == integration.owner_id, guest_job.integration_id == integration.id,
-        guest_job.caller_telegram_id == integration.owner_telegram_id,
-        guest_job.state == "done", guest_job.deleted_at.is_(None),
-    ).limit(1))
-    question = asked.text if asked else guest.prompt_text if guest else None
-    quote = asked.quote if asked else guest.quote if guest else None
-    origin = asked or guest
-    asked_at = (origin.started_at or run.started_at) if origin else None
-    answer = await db.scalar(select(AIMessage.content).where(
-        AIMessage.id == reply_id, AIMessage.conversation_id == run.conversation_id, AIMessage.role == "assistant",
-    )) if reply_id else None
+    question: str | None
+    answer: str | None
+    if delivered:
+        question, quote, answer, asked_at = delivered.question, delivered.quote, delivered.answer, delivered.asked_at
+    else:
+        question = asked.text if asked else guest.prompt_text if guest else None
+        quote = asked.quote if asked else guest.quote if guest else None
+        origin = asked or guest
+        asked_at = (origin.started_at or run.started_at) if origin else None
+        answer = await db.scalar(select(AIMessage.content).where(
+            AIMessage.id == reply_id, AIMessage.conversation_id == run.conversation_id, AIMessage.role == "assistant",
+        )) if reply_id else None
     return AnswerTraceOut(
+        usage=summarize(run, chat, model),
         question=question[:MAX_QUESTION] if question else None,
         quote=quote[:MAX_QUESTION] if quote else None,
         answer=answer[:MAX_ANSWER] if isinstance(answer, str) and answer else None,
         asked_at=utc(asked_at) if asked_at else None,
-        run_id=parsed_run_id, duration_ms=duration_ms, model=model,
+        run_id=parsed_run_id, duration_ms=_duration(run), model=safe_label(model),
         steps=list(steps.values()), sources=list(sources.values()),
         history_message_count=completed_count if completed_count is not None else started_count,
-        memory_facts=await _memory_facts(db, run, reply_id),
+        memory_facts=[] if delivered else await _memory_facts(db, run, reply_id),
     )
 
 

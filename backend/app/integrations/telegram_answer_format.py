@@ -52,6 +52,16 @@ class MessageEntity(TypedDict):
     custom_emoji_id: NotRequired[str]
 
 
+def answer_trace_url(username: str | None, run_id: str | None) -> str | None:
+    if run_id and re.fullmatch(r"[A-Za-z0-9_]{1,64}", username or ""):
+        return f"https://t.me/{username}?startapp=run__{run_id}"
+    return None
+
+
+def trace_keyboard(url: str | None) -> dict | None:
+    return {"inline_keyboard": [[{"text": TRACE_LABEL, "url": url}]]} if url else None
+
+
 def _utf16_length(text: str) -> int:
     return len(text) + sum(ord(character) > 0xFFFF for character in text)
 

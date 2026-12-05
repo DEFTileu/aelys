@@ -938,8 +938,24 @@ metadata, final sources, the number of history messages, and current versions of
 used memory facts. It also returns the owner's own question, the quoted message
 it replied to, when it was asked, and the saved reply of this run (Markdown,
 rendered as text by the page). Raw event payloads, model reasoning, system prompts, credentials,
-and Business content are excluded. Legacy runs without context counters return
+and private Business notes are excluded. Delivered Business replies require the
+current Telegram origin and binding. Legacy runs without context counters return
 an unknown count rather than an inferred value.
+
+`GET /api/v1/telegram/answer-trace/sessions` uses the same signed owner
+authentication. It returns `items` ordered by descending creation time and ID,
+plus an exclusive `next_cursor` for the next page. Pass the cursor as `cursor`
+and optionally set `limit` (1–50, default 20). Each row contains the conversation
+ID, channel label, status, creation time, provider, model, saved input/output
+token counts, and the decimal-string USD amount used for budget accounting.
+Older records may contain estimated token counts and retained reservations.
+Missing metrics are null. Conversation titles, source payloads, and message
+content are excluded from this projection.
+
+Launching without a run ID opens the journal. Detail links reuse the projection
+under `usage`, and resolve Telegram messages through the delivery checks.
+Ordinary app chat requires a certified, unsourced prompt/reply pair and current
+conversation grants. Other runs remain available for accounting only.
 
 `/telegram/answer-trace` serves the public static Mini App shell and its local
 assets. A bot Main Mini App must point to its public HTTPS URL before live use.

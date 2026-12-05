@@ -18,6 +18,7 @@ from app.domains.recurrence import utc
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .telegram_answer_format import answer_trace_url, presented_answer_message
 from .telegram_models import (
     TelegramAgentEnrollment,
     TelegramAgentReply,
@@ -77,9 +78,9 @@ async def enqueue_agent_reply(
         ).on_conflict_do_nothing(index_elements=["execution_id"]))
 
 
-async def _bound_reply(
+async def bound_reply(
     db: AsyncSession, integration_id: str, execution_id: str,
-) -> tuple[AutomationRule, TelegramIntegration, str, int] | None:
+) -> tuple[TelegramIntegration, str, int] | None:
     statement = (select(AutomationRule, TelegramIntegration, AIMessage.content,
         TelegramAgentEnrollment.recipient_id, AIRun.tool_scope_json, AIConversation.tool_scope_json).select_from(TelegramAgentReply)
         .join(AutomationExecution, AutomationExecution.id == TelegramAgentReply.execution_id)
@@ -90,6 +91,7 @@ async def _bound_reply(
         .join(AIConversation, AIConversation.id == AIRun.conversation_id)
         .join(AIMessage, AIMessage.id == TelegramAgentReply.message_id)
         .where(TelegramAgentReply.execution_id == execution_id,
+            TelegramAgentReply.integration_id == integration_id, AIConversation.project_id.is_(None),
             TelegramAgentEnrollment.generation == TelegramAgentReply.generation,
             AutomationRule.version == TelegramAgentReply.rule_version,
             TelegramIntegration.id == integration_id, TelegramIntegration.enabled.is_(True),
@@ -110,7 +112,7 @@ async def _bound_reply(
     rule, item, text, recipient, grant_at_run, current_grant = row
     if not set(grant_at_run.get("scopes", [])) <= set(current_grant.get("scopes", [])):
         return None
-    return rule, item, text, recipient
+    return (item, text, recipient) if _consented(rule) else None
 
 
 async def deliver_agent_replies(integration_id: str, *, at: datetime | None = None) -> None:
@@ -136,11 +138,11 @@ async def deliver_agent_replies(integration_id: str, *, at: datetime | None = No
             await db.commit()
             if claim is None:
                 continue
-            row = await _bound_reply(db, integration_id, execution_id)
+            row = await bound_reply(db, integration_id, execution_id)
             if row is None:
                 continue
-            rule, item, text, recipient = row
-            if not _consented(rule) or not item.encrypted_token or not text.strip():
+            item, text, recipient = row
+            if not item.encrypted_token or not text.strip():
                 continue
             instant = utc(at or now())
             if quiet_delivery_at(item, instant) > instant:
@@ -153,7 +155,13 @@ async def deliver_agent_replies(integration_id: str, *, at: datetime | None = No
             try:
                 authorize(item, "telegram.notify_owner", external=True)
                 async with service.TelegramClient(decrypt_secret(item.encrypted_token)) as client:
-                    await client.send_message(recipient, text if len(text) <= 4096 else text[:4095] + "…")
+                    wire, entities = presented_answer_message(text, answer_trace_url(item.bot_username, execution_id))
+                    receipt = await client.send_message(recipient, wire, entities=entities)
+                if type(receipt.get("message_id")) is int and receipt["message_id"] > 0:
+                    await db.execute(update(TelegramAgentReply).where(
+                        TelegramAgentReply.execution_id == execution_id,
+                    ).values(delivered=True))
+                    await db.commit()
             except TelegramError as error:
                 if retry := error.retry_send_at(utc(at or now())):
                     await db.execute(update(TelegramAgentReply).where(
