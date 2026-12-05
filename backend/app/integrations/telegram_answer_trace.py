@@ -64,8 +64,9 @@ MAX_MEMORY_REFS = 200
 MAX_QUESTION = 4000
 MAX_ANSWER = 20000
 EVENT_TYPES = ("ai.run.started", "ai.run.completed", "ai.run.failed", "ai.tool.requested", "ai.tool.result")
-COMPLETED_OUTCOMES = frozenset({"reply", "no_reply", "handoff", "completed"})
-Outcome = Literal["reply", "no_reply", "handoff", "completed", "failed", "blocked", "cancelled", "running", "unknown", "edited"]
+# A tuple compares by equality, so a malformed dict or list outcome never raises on lookup.
+COMPLETED_OUTCOMES = ("reply", "no_reply", "handoff", "completed")
+Outcome = Literal["reply", "no_reply", "handoff", "completed", "failed", "blocked", "cancelled", "running", "unknown"]
 
 
 class _TraceRoute(APIRoute):

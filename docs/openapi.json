@@ -10537,8 +10537,7 @@
                   "blocked",
                   "cancelled",
                   "running",
-                  "unknown",
-                  "edited"
+                  "unknown"
                 ]
               },
               {

@@ -297,10 +297,13 @@ async def test_bounds_fields_and_ignores_malformed_and_unknown_events(trace_db):
                 "tool": "web_search", "call_id": "search", "result": {"status": "ok", "sources": sources},
             }),
             *(event(run, 8 + i, "ai.tool.requested", {"tool": "list_tasks", "call_id": str(i)}) for i in range(105)),
+            event(run, 113, "ai.run.completed", {"outcome": {"edited": PRIVATE}}),
+            event(run, 114, "ai.run.completed", {"outcome": ["edited"]}),
         ])
     response = await client.get(f"{API}/{run.id}", headers=headers())
     assert response.status_code == 200, response.text
     body = response.json()
+    assert body["outcome"] == "completed"
     assert body["history_message_count"] is None
     assert body["model"] == "auto"
     assert len(body["steps"]) == 100
@@ -341,6 +344,8 @@ def test_openapi_has_answer_trace_response_model():
     assert operation is not None
     schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
     assert schema["$ref"].endswith("/AnswerTraceOut")
+    outcome, _ = app.openapi()["components"]["schemas"]["AnswerTraceOut"]["properties"]["outcome"]["anyOf"]
+    assert "edited" not in outcome["enum"]
     assert not any(path.startswith(PAGE) for path in paths)
 
 
