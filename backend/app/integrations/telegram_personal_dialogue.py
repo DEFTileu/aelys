@@ -120,7 +120,7 @@ def owner_scopes(text: str, *, quoted: bool = False, sources: frozenset[str] = T
 async def _send_owner(
     integration_id: str, text: str, *, job_id: str | None = None,
     required_sources: frozenset[str] = frozenset(), answer_run_id: str | None = None,
-    progress: TurnProgress | None = None,
+    progress: TurnProgress | None = None, reply_markup: dict | None = None,
 ) -> None:
     from .telegram_service import TelegramClient
     async with database.SessionLocal() as db:
@@ -156,11 +156,12 @@ async def _send_owner(
     if progress and progress.delivery_status == 'unknown':
         raise RuntimeError('Telegram status delivery unknown')
     async with TelegramClient(token) as client:
-        for chunk, entities in chunks:
+        for index, (chunk, entities) in enumerate(chunks):
+            markup = {'reply_markup': reply_markup} if reply_markup and index == len(chunks) - 1 else {}
             if entities:
-                await client.send_message(chat_id, chunk, entities=entities)
+                await client.send_message(chat_id, chunk, entities=entities, **markup)
             else:
-                await client.send_message(chat_id, chunk)
+                await client.send_message(chat_id, chunk, **markup)
 
 
 class _LiveDraft:

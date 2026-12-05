@@ -483,3 +483,72 @@ async def test_contact_observation_after_unavailable_owner_turn(state):
         ('user', target.text),
     ]
     assert 'distinguish what the contact asks' in messages[0].content
+
+
+async def run_events(db, run_id):
+    from app.core.models import AIRunEvent
+    rows = await db.scalars(select(AIRunEvent).where(AIRunEvent.run_id == run_id).order_by(AIRunEvent.sequence))
+    return [(row.event_type, row.payload) for row in rows]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where,source", [("target", "incoming_message"), ("history-5", "chat_history"),
+                                          ("instructions", "instructions")])
+async def test_sensitive_block_is_a_durable_failed_run_naming_the_input(state, monkeypatch, where, source):
+    from app.ai.egress import ensure_safe_request
+    from app.ai.models import ProviderRequest
+
+    db, integration, target, calls, _ = state
+    phone = "+7 (701) 555-12-34"
+    if where == "instructions":
+        integration.instructions = f"Call me at {phone}"
+    else:
+        (await db.get(TelegramBusinessMessage, where)).text = f"my number {phone}"
+    class EgressService:
+        def select(self, request):
+            return SimpleNamespace(provider=ProviderKind.CLAUDE, model="model-x")
+
+        async def complete(self, run_id, request, messages, **kwargs):
+            ensure_safe_request(ProviderRequest("model-x", messages))
+            calls.append(messages)
+
+    monkeypatch.setattr(telegram_ai.ai_api, "_service", lambda *args: EgressService())
+    with pytest.raises(telegram_ai.TelegramAIError) as failure:
+        await telegram_ai.generate_business_draft(db, integration, target)
+    assert failure.value.code == "SENSITIVE_DATA_BLOCKED" and failure.value.run_id and not calls
+    run = await db.get(AIRun, failure.value.run_id)
+    assert (run.status, run.provider, run.model, run.provider_id) == ("failed", "claude", "model-x", "provider")
+    events = await run_events(db, run.id)
+    assert events[0] == ("ai.run.started", {"provider": "claude", "model": "model-x", "history_message_count": 11})
+    assert events[1] == ("ai.run.failed", {"code": "SENSITIVE_DATA_BLOCKED", "provider_called": False,
+                                           "sensitive_categories": ["phone"], "sensitive_sources": [source]})
+    assert "701" not in repr(events)
+
+
+@pytest.mark.asyncio
+async def test_pre_call_failures_and_local_handoffs_keep_a_run(state):
+    db, integration, target, calls, _ = state
+    integration.provider_id = None
+    with pytest.raises(telegram_ai.TelegramAIError) as failure:
+        await telegram_ai.generate_business_draft(db, integration, target)
+    run = await db.get(AIRun, failure.value.run_id)
+    assert (run.status, run.provider, run.provider_id) == ("failed", "unknown", None)
+    assert await run_events(db, run.id) == [("ai.run.failed", {"code": "PROVIDER_REQUIRED", "provider_called": False})]
+    integration.provider_id = "provider"
+    target.media_metadata = json.dumps({"kind": "voice", "file_id": "private-file"})
+    decision = await telegram_ai.generate_business_draft(db, integration, target)
+    assert decision.action == "handoff" and decision.error_code == "BUSINESS_AUDIO_UNSUPPORTED" and not calls
+    run = await db.get(AIRun, decision.run_id)
+    assert run.status == "completed" and run.provider == "claude"
+    assert await run_events(db, run.id) == [("ai.run.completed", {"outcome": "handoff", "provider_called": False})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,action", [('{"action":"no_reply","text":null,"owner_note":null}', "no_reply"),
+                                            ('{"action":"handoff","text":null,"owner_note":"Call back"}', "handoff")])
+async def test_terminal_provider_decisions_are_linked_runs(state, payload, action):
+    db, integration, target, calls, result = state
+    result.response.text = payload
+    decision = await telegram_ai.generate_business_draft(db, integration, target)
+    assert decision.action == action and decision.run_id == str(calls[0][0])
+    assert (await run_events(db, decision.run_id))[-1] == ("ai.run.completed", {"outcome": action, "provider_called": True})

@@ -560,17 +560,20 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
             try:
                 authorize(item, "telegram.notify_owner", external=True)
                 async with TelegramClient(decrypt_secret(item.encrypted_token)) as client:
-                    await client.send_message(item.owner_telegram_id, f"{message.chat_title}\n{draft.owner_note}")
+                    await client.send_message(item.owner_telegram_id, f"{message.chat_title}\n{draft.owner_note}",
+                                              reply_markup=trace_keyboard(answer_trace_url(item.bot_username, draft.run_id)))
             except Exception:  # noqa: BLE001 - durable Notification survives failed Telegram delivery
                 logger.info("Telegram handoff notification unavailable")
     except TelegramAIError as exc:
         from .telegram_command_errors import notice
-        failed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version).values(draft_status="failed", draft_error_code=exc.code, updated_at=now(), version=TelegramBusinessMessage.version + 1))
+        failed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version).values(draft_status="failed", draft_run_id=exc.run_id, draft_error_code=exc.code, updated_at=now(), version=TelegramBusinessMessage.version + 1))
         await db.commit()
         if automatic and int(getattr(failed, "rowcount", 0) or 0) == 1:
             from .telegram_personal_dialogue import _send_owner
+            title = f"Автоответчик Telegram · {message.chat_title}" if message.chat_title else "Автоответчик Telegram"
             try:
-                await _send_owner(item.id, f"Автоответчик Telegram\n{notice(exc.code)}\nID: {message.id}")
+                await _send_owner(item.id, f"{title}\n{notice(exc.code)}\nID: {message.id}",
+                                  reply_markup=trace_keyboard(answer_trace_url(item.bot_username, exc.run_id)))
             except Exception:  # noqa: BLE001 - the recorded failure remains available via /errors
                 logger.info("Telegram business failure notice unavailable")
         raise error(409, exc.code, notice(exc.code)) from None

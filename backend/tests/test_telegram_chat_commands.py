@@ -57,6 +57,9 @@ async def configured(setup, monkeypatch):
         usage=SimpleNamespace(usage=SimpleNamespace(input_tokens=20, output_tokens=15), estimated_cost=Decimal('0.01')))
 
     class FakeService:
+        def select(self, routing):
+            return SimpleNamespace(provider=result.provider, model=result.model)
+
         async def complete(self, run_id, routing, messages, **kwargs):
             calls.append((messages, kwargs))
             return result

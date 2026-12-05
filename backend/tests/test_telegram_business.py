@@ -622,9 +622,15 @@ async def test_auto_reply_uses_real_ai_harness_and_records_usage(setup, monkeypa
         assert not fake.sent
     async with sessions() as session:
         run = (await session.execute(select(AIRun))).scalar_one()
-        assert run.status == "completed" and run.token_counts == {"input": 11, "output": 7}
+        # An unusable decision still keeps the provider usage on its failed run.
+        assert run.status == ("failed" if expected_status == "failed" else "completed")
+        assert run.token_counts == {"input": 11, "output": 7}
         obj = await session.get(TelegramBusinessMessage, row["id"])
-        assert obj.draft_status == expected_status
+        assert obj.draft_status == expected_status and obj.draft_run_id == run.id
+    if expected_status == "failed":
+        assert fake.sent[0][1].startswith(f"Автоответчик Telegram · {obj.chat_title}\n")
+        button, = fake.sent[0][2]["reply_markup"]["inline_keyboard"][0]
+        assert button == {"text": "Как я ответил", "url": f"https://t.me/aelys_test_bot?startapp=run__{run.id}"}
         assert obj.reply_message_id == (500 if expected_status == 'sent' else None)
 
 
