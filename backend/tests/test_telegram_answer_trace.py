@@ -3,6 +3,7 @@ import hmac
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -129,7 +130,7 @@ async def test_projects_steps_sources_and_final_history_count(trace_db):
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-frame-options"] == "DENY"
     payload = response.json()
-    assert set(payload) == {"run_id", "duration_ms", "model", "steps", "sources", "history_message_count", "memory_facts",
+    assert set(payload) == {"usage", "run_id", "duration_ms", "model", "steps", "sources", "history_message_count", "memory_facts",
                             "question", "quote", "answer", "asked_at"}
     assert (payload["question"], payload["quote"], payload["answer"]) == (QUESTION, "Прошлый ответ", None)
     assert payload["asked_at"].startswith(AT.strftime("%Y-%m-%dT%H:%M"))
@@ -393,3 +394,79 @@ async def test_personal_card_rechecks_saved_binding_project_and_grants(trace_db,
         else:
             saved.status = "failed"
     assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404
+
+
+async def test_session_journal_pages_and_authentication(trace_db):
+    client, sessions, run, integration = trace_db
+    async with sessions.begin() as session:
+        session.add(event(run, 1, "ai.run.started", {"model": "resolved-model", "prompt": PRIVATE}))
+        other = await owner(session, OWNER + 1, OTHER_TOKEN)
+        foreign = await new_run(session, other)
+        failed = await new_run(session, integration, personal=False, status="failed")
+        failed.token_counts = {"input": 0, "output": 17, "raw": PRIVATE}
+        failed.cost_estimate = Decimal("0.00123456")
+        failed.model = "sk-sensitive-secret-fixture"
+        failed.created_at = run.created_at + timedelta(seconds=1)
+    path = f"{API}/sessions"
+    malformed = await client.get(path, headers=headers(), params={"cursor": PRIVATE * 3})
+    assert malformed.status_code == 422 and PRIVATE not in malformed.text
+    for auth in [signed(age=3601), signed(user_id=OWNER + 1)]:
+        assert (await client.get(path, headers=headers(auth))).status_code == 401
+    first = await client.get(path, headers=headers(), params={"limit": 1, "owner_id": other.owner_id})
+    assert first.status_code == 200
+    assert "no-store" in first.headers["cache-control"]
+    assert PRIVATE not in first.text and TOKEN not in first.text
+    assert "sk-sensitive" not in first.text
+    summary, = first.json()["items"]
+    assert summary["run_id"] == first.json()["next_cursor"] == failed.id
+    assert summary["status"] == "failed" and summary["budget_amount"] == "0.00123456"
+    assert (summary["input_tokens"], summary["output_tokens"]) == (0, 17)
+    second = await client.get(path, headers=headers(), params={"limit": 1, "cursor": failed.id})
+    older, = second.json()["items"]
+    assert older["run_id"] == run.id and second.json()["next_cursor"] is None
+    assert older["model"] == "resolved-model" and PRIVATE not in second.text
+    assert older["input_tokens"] is older["output_tokens"] is older["budget_amount"] is None
+    assert (await client.get(path, headers=headers(), params={"cursor": foreign.id})).status_code == 404
+
+
+async def test_certified_app_pair_requires_live_conversation_grants(trace_db):
+    client, sessions, _, integration = trace_db
+    async with sessions.begin() as session:
+        run = await new_run(session, integration, personal=False)
+        chat = await session.get(AIConversation, run.conversation_id)
+        chat.title = "App chat"
+        chat.tool_scope_json = run.tool_scope_json = {"scopes": ["notes.read"]}
+        prompt = await session.get(AIMessage, run.prompt_message_id)
+        prompt.content, prompt.created_at = "User question", AT
+        reply = AIMessage(conversation_id=chat.id, role="assistant", content="Certified reply", created_at=AT)
+        session.add(reply)
+        await session.flush()
+        run.recallable_reply_id, run.request_fingerprint = reply.id, "f" * 64
+        session.add(AIMessage(conversation_id=chat.id, role="assistant", content=PRIVATE))
+    response = await client.get(f"{API}/{run.id}", headers=headers())
+    assert response.status_code == 200, response.text
+    assert (response.json()["question"], response.json()["answer"]) == ("User question", "Certified reply")
+    assert PRIVATE not in response.text
+    async with sessions.begin() as session:
+        (await session.get(AIConversation, chat.id)).tool_scope_json = {"scopes": []}
+    assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404
+
+
+async def test_journal_reservations_and_deleted_project(trace_db):
+    client, sessions, run, integration = trace_db
+    async with sessions.begin() as session:
+        job = await new_run(session, integration, personal=False, status="unknown")
+        job.token_counts = {"billing": "reserved_estimate", "input": False}
+        job.cost_estimate = Decimal("0.10000001")
+        chat = await session.get(AIConversation, job.conversation_id)
+        chat.tool_scope_json = {"origin": "automation"}
+        chat.title = PRIVATE
+        (await session.get(AIConversation, run.conversation_id)).project_id = str(uuid4())
+    response = await client.get(f"{API}/sessions", headers=headers())
+    assert response.status_code == 200
+    entry, = response.json()["items"]
+    assert entry["channel"] == "Automation" and entry["budget_amount"] == "0.10000001"
+    assert entry["budget_kind"] == "reserved_estimate"
+    assert entry["input_tokens"] is entry["output_tokens"] is None
+    assert PRIVATE not in response.text and run.id not in response.text
+    assert (await client.get(f"{API}/{job.id}", headers=headers())).status_code == 404

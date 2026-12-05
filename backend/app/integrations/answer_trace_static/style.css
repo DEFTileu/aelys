@@ -252,3 +252,8 @@ html:has(dialog[open]) { overflow: hidden; }
   dialog[open] { animation: sheet-enter 200ms cubic-bezier(.2, .8, .2, 1); }
   @keyframes sheet-enter { from { transform: translateY(1.5rem); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 }
+
+#sessions-list > li { padding-block: .75rem; border-bottom: 1px solid var(--line); }
+#sessions-list button { max-width: 100%; overflow-wrap: anywhere; text-align: start; }
+#sessions-list p { margin-top: .35rem; font-size: .875rem; }
+#sessions-list { margin-bottom: 1rem; }

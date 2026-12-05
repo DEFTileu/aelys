@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
     <title>Как я ответил · Aelys</title>
-    <link rel="stylesheet" href="/telegram/answer-trace/style.css?v=design-v3">
+    <link rel="stylesheet" href="/telegram/answer-trace/style.css?v=journal-v1">
     <script id="telegram-sdk" src="https://telegram.org/js/telegram-web-app.js" async></script>
-    <script src="/telegram/answer-trace/app.js?v=design-v3" defer></script>
+    <script src="/telegram/answer-trace/app.js?v=journal-v1" defer></script>
   </head>
   <body>
     <main>
       <header class="page-header">
-        <h1>Как я ответил</h1>
+        <h1 id="page-title">Как я ответил</h1>
       </header>
 
       <p id="loading" role="status">Загружаю шаги ответа…</p>
@@ -20,6 +20,13 @@
         <h2 id="error-title">Не удалось загрузить</h2>
         <p id="error-message"></p>
         <button id="retry" type="button">Повторить</button>
+      </section>
+
+      <button id="back-sessions" class="sources-pill" type="button" hidden>К журналу</button>
+      <section id="sessions" hidden>
+        <ul id="sessions-list" class="step-list"></ul>
+        <button id="previous-page" class="sources-pill" type="button" hidden>Новее</button>
+        <button id="next-page" class="sources-pill" type="button" hidden>Старее</button>
       </section>
 
       <article id="trace" hidden>
@@ -46,6 +53,7 @@
             <h2 id="context-title" class="section-title">Контекст</h2>
             <p id="history-count"></p>
             <p id="model" class="secondary"></p>
+            <p id="usage" class="secondary"></p>
             <h3 class="section-title">Использованная память</h3>
             <ul id="memory-facts" class="memory-list"></ul>
           </section>

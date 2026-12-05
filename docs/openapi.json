@@ -8968,6 +8968,66 @@
         }
       }
     },
+    "/api/v1/telegram/answer-trace/sessions": {
+      "get": {
+        "summary": "Sessions",
+        "operationId": "sessions_api_v1_telegram_answer_trace_sessions_get",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 36
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/telegram/answer-trace/{run_id}": {
       "get": {
         "summary": "Answer Trace",
@@ -10335,6 +10395,9 @@
       },
       "AnswerTraceOut": {
         "properties": {
+          "usage": {
+            "$ref": "#/components/schemas/RunSummary"
+          },
           "run_id": {
             "type": "string",
             "format": "uuid",
@@ -10441,6 +10504,7 @@
         },
         "type": "object",
         "required": [
+          "usage",
           "run_id",
           "duration_ms",
           "model",
@@ -16619,6 +16683,130 @@
           "deleted_at"
         ],
         "title": "RunOut"
+      },
+      "RunPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunSummary"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "RunPage"
+      },
+      "RunSummary": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id"
+          },
+          "conversation_id": {
+            "type": "string",
+            "title": "Conversation Id"
+          },
+          "channel": {
+            "type": "string",
+            "title": "Channel"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          },
+          "budget_amount": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Budget Amount"
+          },
+          "budget_kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "reserved_estimate",
+                  "budget_accounting"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Budget Kind"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "conversation_id",
+          "channel",
+          "status",
+          "created_at",
+          "provider",
+          "model",
+          "input_tokens",
+          "output_tokens",
+          "budget_amount",
+          "budget_kind"
+        ],
+        "title": "RunSummary"
       },
       "SecretIn": {
         "properties": {
