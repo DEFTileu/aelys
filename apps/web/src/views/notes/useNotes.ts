@@ -32,6 +32,7 @@ export function useNotes(apiStatus: ApiStatus) {
   const compactEditor = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 700px)').matches === true
   const [mobileEditor, setMobileEditor] = useState(() => !!new URLSearchParams(window.location.search).get('note'))
   const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(window.location.search).get('note'))
+  const [editingId, setEditingId] = useState<string | null>(null)
   type Draft = { projectId?: string | null; title: string; body: string; folder: string; tags: readonly string[]; base: NoteOut }
   const { drafts, setDrafts, status: draftStatus } = useDurableDrafts<Record<string, Draft>>('notes')
   const [createIntent, setCreateIntent] = useState(false)
@@ -71,7 +72,11 @@ export function useNotes(apiStatus: ApiStatus) {
       const params = new URLSearchParams(window.location.search)
       if (params.get('create') === '1') setCreateIntent(true)
       const noteId = params.get('note')
-      if (noteId) { setFolder('all'); setTag(null); setQuery(''); setSelectedId(noteId); setMobileEditor(true); setCreateIntent(false) }
+      if (noteId) {
+        setFolder('all'); setTag(null); setQuery(''); setSelectedId(noteId); setMobileEditor(true); setCreateIntent(false)
+        setEditingId(params.get('edit') === '1' ? noteId : null)
+        setNewTag('')
+      }
     }
     applyIntent()
     window.addEventListener('popstate', applyIntent)
@@ -81,6 +86,16 @@ export function useNotes(apiStatus: ApiStatus) {
   const tags = useMemo(() => [...new Set([...(collection.facets?.tags ?? []), ...notes.flatMap((note) => note.tags ?? [])])].sort((a, b) => a.localeCompare(b)), [notes, collection.facets])
   const visible = useMemo(() => { const needle = query.trim().toLowerCase(); return notes.filter((note) => (folder === 'all' || (folder === 'unfiled' ? !note.folder : `folder:${note.folder}` === folder)) && (!tag || (note.tags ?? []).includes(tag)) && (!needle || `${note.title} ${note.markdown_body} ${(note.tags ?? []).join(' ')}`.toLowerCase().includes(needle))) }, [notes, query, folder, tag])
   const selected = visible.find((note) => note.id === selectedId) ?? (collection.source !== 'auth' && linkedNote?.id === selectedId && !query && folder === 'all' && !tag ? linkedNote : visible[0])
+  const editing = !!selected && selected.id === editingId
+  const finishEditing = () => { setEditingId(null); setNewTag('') }
+  const openNote = (id: string) => { finishEditing(); setSelectedId(id); setMobileEditor(true) }
+  const backToList = () => { finishEditing(); setMobileEditor(false) }
+  const startEditing = () => {
+    if (!selected) return
+    setSavedNotice(null)
+    setEditingId(selected.id)
+  }
+  useEffect(() => { if (editing) titleInput.current?.focus() }, [editing, selected?.id])
   const draft = selected ? drafts[selected.id] ?? { projectId: selected.project_id, title: selected.title, body: selected.markdown_body, folder: selected.folder ?? '', tags: selected.tags ?? [], base: selected } : undefined
   const editDraft = (change: Partial<Pick<Draft, 'title' | 'body' | 'folder' | 'tags' | 'projectId'>>) => {
     if (!selected || !draft) return
@@ -88,7 +103,11 @@ export function useNotes(apiStatus: ApiStatus) {
   }
   const canWrite = apiStatus === 'ready' && collection.source === 'live' && !collection.refreshing && (typeof navigator === 'undefined' || navigator.onLine)
   const showSavedNotice = !!savedNotice && canWrite && selected?.id === savedNotice.id && draft?.title === savedNotice.title && draft.body === savedNotice.markdown_body && draft.folder === (selected?.folder ?? '') && JSON.stringify(draft.tags) === JSON.stringify(selected?.tags ?? []) && (draft.projectId === undefined ? draft.base.project_id : draft.projectId) === selected?.project_id
-  useEffect(() => { if (savedNotice && !showSavedNotice) setSavedNotice(null) }, [savedNotice, showSavedNotice])
+  useEffect(() => {
+    if (!savedNotice) return
+    if (!drafts[savedNotice.id]) setEditingId(id => id === savedNotice.id ? null : id)
+    if (!showSavedNotice) setSavedNotice(null)
+  }, [drafts, savedNotice, showSavedNotice])
   const beginWrite = () => {
     if (!canWrite || writeLock.current) return false
     writeLock.current = true; setWriting(true); return true
@@ -103,8 +122,7 @@ export function useNotes(apiStatus: ApiStatus) {
     try {
       const inFolder = folder.startsWith('folder:') ? folder.slice(7) : undefined
       const created = await getSharedApiClient().createNote({ title: '', markdown_body: '', ...(inFolder ? { folder: inFolder } : {}), ...(tag ? { tags: [tag] } : {}) }, { idempotencyKey: createOperation.current, queueOnOffline: false })
-      setNotes((current) => [created, ...current]); setQuery(''); setSelectedId(created.id); setMobileEditor(true); createOperation.current = null; setMessage('')
-      window.setTimeout(() => titleInput.current?.focus(), 60)
+      setNotes((current) => [created, ...current]); setQuery(''); openNote(created.id); setEditingId(created.id); createOperation.current = null; setMessage('')
     } catch (error) {
       if (error instanceof ApiError && error.status < 500 && error.status !== 408) { createOperation.current = null; setMessage(`${error.code}: ${error.message}`) }
       else { setCreateUncertain(true); setMessage('Creation may have succeeded. Check the notes list before creating another note; reload this view to continue.') }
@@ -119,6 +137,7 @@ export function useNotes(apiStatus: ApiStatus) {
       const saved = await getSharedApiClient().updateNote(selected.id, { title: snapshot.title.trim() || snapshot.base.title, markdown_body: snapshot.body, parent_id: snapshot.base.parent_id, project_id: snapshot.projectId === undefined ? snapshot.base.project_id : snapshot.projectId, knowledge_enabled: snapshot.base.knowledge_enabled ?? false, ...(snapshot.base.folder !== undefined || snapshot.folder ? { folder: snapshot.folder.trim() || null } : {}), ...(snapshot.base.tags !== undefined || snapshot.tags.length ? { tags: snapshot.tags } : {}) }, { query: { version: snapshot.base.version }, queueOnOffline: false })
       const organizationAccepted = (saved.folder ?? null) === (snapshot.folder.trim() || null) && JSON.stringify(saved.tags ?? []) === JSON.stringify(snapshot.tags)
       setNotes((current) => current.map((note) => note.id === saved.id ? saved : note))
+      setLinkedNote(current => current?.id === saved.id ? saved : current)
       setDrafts((current) => {
         const next = { ...current }; const existing = next[saved.id]
         if (existing && (!organizationAccepted || existing.title !== snapshot.title || existing.body !== snapshot.body || existing.folder !== snapshot.folder || existing.projectId !== snapshot.projectId || JSON.stringify(existing.tags) !== JSON.stringify(snapshot.tags))) next[saved.id] = { ...existing, base: saved }
@@ -158,7 +177,7 @@ export function useNotes(apiStatus: ApiStatus) {
       await getSharedApiClient().deleteNote(selected.id, { queueOnOffline: false })
       setNotes((current) => current.filter((note) => note.id !== selected.id))
       setDrafts((current) => { const next = { ...current }; delete next[selected.id]; return next })
-      setSelectedId(null); setMobileEditor(false); setDeleteTarget(null); setMessage('Note deleted.')
+      setSelectedId(null); backToList(); setDeleteTarget(null); setMessage('Note deleted.')
     } catch { setDeleteError('Could not confirm deletion. Your draft is preserved; reload before retrying.') }
     finally { endWrite() }
   }
@@ -175,5 +194,5 @@ export function useNotes(apiStatus: ApiStatus) {
     setNotes((current) => current.map((note) => note.id === latestConflict.id ? latestConflict : note))
     setConflictId(null); setLatestConflict(null); setMessage('Latest version selected. Your draft is unchanged; save when ready.')
   }
-  return { projects, projectsAvailable, query, setQuery, folder, setFolder, tag, setTag, newTag, setNewTag, compactEditor, mobileEditor, setMobileEditor, selected, setSelectedId, tags, draft, drafts, status, draftStatus, notes, titleInput, message, writing, conflictId, latestConflict, collection, load, folders, visible, editDraft, canWrite, showSavedNotice, newNote, saveNote, togglePin, deleteNote, deleteTarget, deleteError, setDeleteTarget, confirmDeleteNote, reviewLatest, useLatestVersion }
+  return { projects, projectsAvailable, query, setQuery, folder, setFolder, tag, setTag, newTag, setNewTag, compactEditor, mobileEditor, selected, openNote, backToList, editing, startEditing, finishEditing, tags, draft, drafts, status, draftStatus, notes, titleInput, message, writing, conflictId, latestConflict, collection, load, folders, visible, editDraft, canWrite, showSavedNotice, newNote, saveNote, togglePin, deleteNote, deleteTarget, deleteError, setDeleteTarget, confirmDeleteNote, reviewLatest, useLatestVersion }
 }

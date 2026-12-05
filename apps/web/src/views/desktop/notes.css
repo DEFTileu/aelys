@@ -1,14 +1,29 @@
-/* Notes, matched to the ACTUAL design: folders panel, note list and editor. Desktop layer; mobile rules stay in actual-projects-notes.css. */
+.notes-live .nl-folder-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notes-live .nl-edit-toggle { flex: none; white-space: nowrap; }
+.notes-live .nl-reading-title { margin: 0; font-size: 28px; line-height: 36px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.notes-live .nl-editor-body .markdown-content input[type=checkbox] { width: auto; }
+
+@media (max-width: 700px) {
+  .notes-live .nl-editor-head { flex-wrap: wrap; }
+  .notes-live .nl-editor-head .nl-folder-input { min-width: 0; max-width: 100%; }
+  .notes-live .nl-reading-title { font-size: 24px; line-height: 32px; }
+}
+
+/* Notes, matched to the ACTUAL design: folders panel, note list and editor. */
 @media (min-width: 701px) {
   .notes-live { padding: 0 28px 28px; }
   .notes-live :where(button, input, textarea) { font: inherit; }
   .notes-live .nl-grid { grid-template-columns: 220px 320px minmax(0, 1fr); gap: 16px; height: calc(100vh - 196px); min-height: 532px; }
+  .notes-live .nl-grid--folders-hidden { grid-template-columns: minmax(0, min(320px, 40%)) minmax(0, 1fr); }
+  .notes-live .nl-grid--folders-hidden .nl-editor { grid-column: auto; }
   .notes-live .nl-card { border: 1px solid var(--pg-line); border-radius: 20px; background: var(--pg-card); box-shadow: var(--pg-shadow); backdrop-filter: none; }
   .notes-live .nl-btn { height: 36px; min-height: 0; padding: 0 12px; border: 1px solid var(--pg-line-btn); border-radius: 10px; background: var(--pg-card); color: var(--pg-ink); font-size: 13px; font-weight: 500; gap: 6px; }
   .notes-live .nl-btn--primary { border: 0; background: var(--pg-violet); color: #fff; }
 
   /* Folders */
   .notes-live .nl-folders { display: flex; flex-direction: column; gap: 2px; padding: 12px; overflow-y: auto; }
+  .notes-live .nl-folders[hidden] { display: none; }
+  .notes-live .nl-folders-toggle { margin-right: auto; }
   .notes-live .nl-new { height: 40px; margin-bottom: 12px; padding: 0 16px; border-radius: 12px; font-size: 14px; justify-content: center; flex: none; }
   .notes-live .nl-new:hover { background: var(--pg-violet-hover); }
   .notes-live .nl-folders h2 { margin: 0; padding: 4px 10px 6px; font-size: 12px; line-height: 16px; font-weight: 600; color: var(--pg-ink-3); }
@@ -53,7 +68,7 @@
   .notes-live .nl-editor-head { display: flex; align-items: center; gap: 8px; height: 56px; min-height: 0; padding: 0 12px 0 16px; border-bottom: 1px solid var(--pg-rule); flex: none; }
   .notes-live .nl-back { display: none; }
   .notes-live .nl-head-folder { color: var(--pg-mute); flex: none; }
-  .notes-live .nl-folder-input { width: 130px; height: 32px; padding: 0 8px; border: 0; border-radius: 9px; background: var(--pg-field); color: var(--pg-ink); font-size: 13px; }
+  .notes-live .nl-folder-input { width: 130px; min-width: 0; height: 32px; padding: 0 8px; border: 0; border-radius: 9px; background: var(--pg-field); color: var(--pg-ink); font-size: 13px; }
   .notes-live .nl-grow { flex: 1; }
   .notes-live .nl-saved { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--pg-mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .notes-live .nl-saved svg { color: #14966C; flex: none; }

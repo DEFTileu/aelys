@@ -68,7 +68,7 @@ export function useKnowledge(apiStatus: ApiStatus) {
     finally { setBusy(false) }
   }
   const edit = (id: string) => {
-    window.history.pushState({}, '', `/notes?note=${encodeURIComponent(id)}`)
+    window.history.pushState({}, '', `/notes?note=${encodeURIComponent(id)}&edit=1`)
     window.dispatchEvent(new PopStateEvent('popstate'))
   }
 
