@@ -29,7 +29,11 @@ for (const [label, Component, kind] of [
   async function open() {
     await act(async () => root.render(<Component apiStatus="ready" />))
     if (kind === 'project') { const card = host.querySelector<HTMLButtonElement>('.pv-card-open'); if (card) await click(card); await click([...host.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Delete')!) }
-    else { await click(host.querySelector<HTMLButtonElement>('[aria-label="Delete note"]')!) }
+    else {
+      const edit = [...host.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Edit note')
+      if (edit) await click(edit)
+      await click(host.querySelector<HTMLButtonElement>('[aria-label="Delete note"]')!)
+    }
   }
   it('opens focused on cancel, supports Escape and does not delete', async () => {
     await open(); expect(dialog().textContent).toContain(kind === 'project' ? project.name : note.title)
