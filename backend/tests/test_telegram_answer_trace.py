@@ -359,3 +359,37 @@ async def test_returns_saved_reply_of_this_run_only(trace_db):
     response = await client.get(f"{API}/{run.id}", headers=headers())
     assert response.json()["answer"] is None
     assert PRIVATE not in response.text
+
+
+async def delivered_card(client, url, *, token, user_id, status=200):
+    run_id = url.split("?startapp=run__")[1]
+    response = await client.get(f"{API}/{run_id}", headers=headers(signed(token=token, user_id=user_id)))
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json()["run_id"] == run_id
+    return response.json()
+
+
+@pytest.mark.parametrize("change", ["recipient", "bot", "missing-project", "revoked-scope", "failed"])
+async def test_personal_card_rechecks_saved_binding_project_and_grants(trace_db, change):
+    client, sessions, run, integration = trace_db
+    async with sessions.begin() as db:
+        from sqlalchemy import select
+
+        saved = await db.get(AIRun, run.id)
+        chat = await db.get(AIConversation, run.conversation_id)
+        job = await db.scalar(select(TelegramPersonalJob).where(TelegramPersonalJob.run_id == run.id))
+        job.recipient_telegram_id = integration.owner_telegram_id
+        job.recipient_bot_id = integration.bot_id
+        if change == "recipient":
+            job.recipient_telegram_id += 1
+        elif change == "bot":
+            job.recipient_bot_id += 1
+        elif change == "missing-project":
+            chat.project_id = str(uuid4())
+        elif change == "revoked-scope":
+            saved.tool_scope_json = {"scopes": ["tasks.read"]}
+            chat.tool_scope_json = {"scopes": []}
+        else:
+            saved.status = "failed"
+    assert (await client.get(f"{API}/{run.id}", headers=headers())).status_code == 404

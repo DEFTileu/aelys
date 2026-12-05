@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .telegram_answer_format import answer_trace_url, trace_keyboard
 from .telegram_models import (
     TelegramBusinessCommand,
     TelegramBusinessConnection,
@@ -126,7 +127,7 @@ async def clear_messages(db: AsyncSession, integration_id: str, connection_id: s
     filters = [TelegramBusinessMessage.integration_id == integration_id]
     if connection_id is not None:
         filters.append(TelegramBusinessMessage.business_connection_id == connection_id)
-    await db.execute(update(TelegramBusinessMessage).where(*filters).values(text="", chat_title="", draft_text=None, draft_sticker=None, owner_note=None, media_metadata=None, reply_to_telegram_message_id=None, draft_status="none", draft_error_code=None, deleted_at=now(), version=TelegramBusinessMessage.version + 1))
+    await db.execute(update(TelegramBusinessMessage).where(*filters).values(text="", chat_title="", draft_run_id=None, draft_text=None, draft_sticker=None, owner_note=None, media_metadata=None, reply_to_telegram_message_id=None, draft_status="none", draft_error_code=None, deleted_at=now(), version=TelegramBusinessMessage.version + 1))
 
 
 async def purge_integration(db: AsyncSession, item: TelegramIntegration) -> None:
@@ -296,6 +297,12 @@ async def ingest_update(
     if payload.get("deleted_business_messages"):
         ids = raw.get("message_ids")
         if isinstance(ids, list):
+            await db.execute(update(TelegramBusinessMessage).where(
+                TelegramBusinessMessage.integration_id == item.id,
+                TelegramBusinessMessage.business_connection_id == connection_id,
+                TelegramBusinessMessage.chat_id == chat["id"],
+                TelegramBusinessMessage.reply_message_id.in_([value for value in ids[:1000] if integer(value)]),
+            ).values(draft_run_id=None))
             sources = list((await db.scalars(select(TelegramBusinessMessage.id).where(
                 TelegramBusinessMessage.integration_id == item.id,
                 TelegramBusinessMessage.business_connection_id == connection_id,
@@ -310,11 +317,18 @@ async def ingest_update(
                 or_(TelegramBusinessCommand.telegram_message_id.in_([value for value in ids[:1000] if integer(value)]),
                     TelegramBusinessCommand.reply_to_message_id.in_([value for value in ids[:1000] if integer(value)])),
             ).values(query="", quote=None, answer=None, knowledge_refs=[], state="failed", error_code="COMMAND_STALE", finished_at=now(), version=TelegramBusinessCommand.version + 1))
-            await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.integration_id == item.id, TelegramBusinessMessage.business_connection_id == connection_id, TelegramBusinessMessage.chat_id == chat["id"], TelegramBusinessMessage.telegram_message_id.in_([value for value in ids[:1000] if integer(value)])).values(text="", chat_title="", draft_text=None, draft_sticker=None, owner_note=None, media_metadata=None, reply_to_telegram_message_id=None, deleted_at=now(), draft_status="none", version=TelegramBusinessMessage.version + 1))
+            await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.integration_id == item.id, TelegramBusinessMessage.business_connection_id == connection_id, TelegramBusinessMessage.chat_id == chat["id"], TelegramBusinessMessage.telegram_message_id.in_([value for value in ids[:1000] if integer(value)])).values(text="", chat_title="", draft_run_id=None, draft_text=None, draft_sticker=None, owner_note=None, media_metadata=None, reply_to_telegram_message_id=None, deleted_at=now(), draft_status="none", version=TelegramBusinessMessage.version + 1))
         return None
     sender = mapping(raw.get("from"))
     if not integer(raw.get("message_id")) or not integer(raw.get("date")) or not integer(sender.get("id")):
         return None
+    if payload.get("edited_business_message"):
+        await db.execute(update(TelegramBusinessMessage).where(
+            TelegramBusinessMessage.integration_id == item.id,
+            TelegramBusinessMessage.business_connection_id == connection_id,
+            TelegramBusinessMessage.chat_id == chat["id"],
+            TelegramBusinessMessage.reply_message_id == raw["message_id"],
+        ).values(draft_run_id=None))
     # Bot echoes never represent owner activity. Owner media/forwards only
     # record that the human answered; no captions, media or forwarded text persist.
     if chat["id"] == item.bot_id or sender.get("is_bot") or raw.get("sender_business_bot"):
@@ -362,6 +376,7 @@ async def ingest_update(
         if stored.deleted_at or (stored.text == text and stored.media_metadata == media_metadata and stored.reply_to_telegram_message_id == reply_id):
             return None
         await invalidate_suggestions(db, integration_id=item.id, source_ids=[stored.id], at=now())
+        stored.draft_run_id = None
         stored.owner_note = None
         stored.media_metadata = media_metadata; stored.reply_to_telegram_message_id = reply_id
         stored.text = text; stored.edited_at = now(); stored.version += 1
@@ -513,7 +528,7 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
     await db.refresh(item)
     if not item.enabled or not item.encrypted_token:
         raise error(409, "TELEGRAM_PAUSED", "Telegram-ассистент приостановлен.")
-    claim = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == version, TelegramBusinessMessage.draft_status.in_(["none", "ready", "failed"] if automatic else ["none", "ready", "failed", "no_reply", "handoff"]), TelegramBusinessMessage.deleted_at.is_(None)).values(draft_status="generating", draft_error_code=None, updated_at=now(), version=TelegramBusinessMessage.version + 1))
+    claim = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == version, TelegramBusinessMessage.draft_status.in_(["none", "ready", "failed"] if automatic else ["none", "ready", "failed", "no_reply", "handoff"]), TelegramBusinessMessage.deleted_at.is_(None)).values(draft_status="generating", draft_run_id=None, draft_error_code=None, updated_at=now(), version=TelegramBusinessMessage.version + 1))
     await db.commit()
     if int(getattr(claim, "rowcount", 0) or 0) != 1:
         raise error(409, "VERSION_CONFLICT", "Сообщение уже изменено. Обновите список.")
@@ -527,7 +542,7 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
         if automatic:
             await check_automatic_reply_current(db, item, message)
         terminal = draft.action != "reply"
-        changed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version, TelegramBusinessMessage.draft_status == "generating", TelegramBusinessMessage.deleted_at.is_(None)).values(draft_text=draft.text, draft_sticker=json.dumps(draft.sticker, separators=(',', ':')) if draft.sticker else None, owner_note=draft.owner_note, draft_status=draft.action if terminal else "ready", draft_error_code=draft.error_code, updated_at=now(), version=TelegramBusinessMessage.version + 1))
+        changed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version, TelegramBusinessMessage.draft_status == "generating", TelegramBusinessMessage.deleted_at.is_(None)).values(draft_run_id=draft.run_id, draft_text=draft.text, draft_sticker=json.dumps(draft.sticker, separators=(',', ':')) if draft.sticker else None, owner_note=draft.owner_note, draft_status=draft.action if terminal else "ready", draft_error_code=draft.error_code, updated_at=now(), version=TelegramBusinessMessage.version + 1))
         notify_owner = False
         if int(getattr(changed, "rowcount", 0) or 0) == 1 and draft.action == "handoff":
             existing_notice = (await db.execute(select(Notification.id).where(
@@ -612,7 +627,10 @@ async def send_reply(db: AsyncSession, item: TelegramIntegration, message: Teleg
         ServerPolicyEngine().authorize(descriptor, ToolCall("telegram.reply", {"chat_id": message.chat_id}), PermissionContext(actor=f"telegram:{item.id}", scopes=frozenset({"telegram.reply"}), allow_external_effects=not automatic or item.auto_reply, policy_id="telegram-business"))
         # Atomic pre-send claim. Ambiguous transport results stay unknown and
         # never auto-retry; Telegram sendMessage has no idempotency parameter.
-        claimed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == version, TelegramBusinessMessage.deleted_at.is_(None), TelegramBusinessMessage.draft_status.in_(["none", "ready", "failed"] if automatic else ["none", "ready", "failed", "no_reply", "handoff"])).values(draft_status="sending", draft_text=text, draft_error_code=None, updated_at=now(), version=TelegramBusinessMessage.version + 1))
+        generated_run = message.draft_run_id if text == (message.draft_text or "") else None
+        keyboard = trace_keyboard(answer_trace_url(item.bot_username, generated_run))
+        markup: dict[str, Any] = {"reply_markup": keyboard} if keyboard else {}
+        claimed = await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == version, TelegramBusinessMessage.deleted_at.is_(None), TelegramBusinessMessage.draft_status.in_(["none", "ready", "failed"] if automatic else ["none", "ready", "failed", "no_reply", "handoff"])).values(draft_status="sending", draft_run_id=generated_run, draft_text=text, draft_error_code=None, updated_at=now(), version=TelegramBusinessMessage.version + 1))
         await db.commit()
         if int(getattr(claimed, "rowcount", 0) or 0) != 1:
             raise error(409, "VERSION_CONFLICT", "Ответ уже отправляется или сообщение изменено.")
@@ -624,9 +642,9 @@ async def send_reply(db: AsyncSession, item: TelegramIntegration, message: Teleg
             raise error(409, "TELEGRAM_PAUSED", "Telegram-ассистент приостановлен.")
         try:
             if text.strip():
-                sent = await client.send_message(message.chat_id, text, business_connection_id=connection.id)
+                sent = await client.send_message(message.chat_id, text, business_connection_id=connection.id, **markup)
             else:
-                sent = await client.send_sticker(message.chat_id, sticker["file_id"], business_connection_id=connection.id)
+                sent = await client.send_sticker(message.chat_id, sticker["file_id"], business_connection_id=connection.id, **markup)
         except TelegramError as exc:
             ambiguous = exc.code in {"timeout", "network_error", "invalid_response"} or (isinstance(exc.code, int) and exc.code >= 500)
             if exc.code == 429:
@@ -642,7 +660,7 @@ async def send_reply(db: AsyncSession, item: TelegramIntegration, message: Teleg
             raise error(503, "TELEGRAM_DELIVERY_UNKNOWN", "Проверьте переписку Telegram.")
         if text.strip() and sticker:
             try:
-                await client.send_sticker(message.chat_id, sticker["file_id"], business_connection_id=connection.id)
+                await client.send_sticker(message.chat_id, sticker["file_id"], business_connection_id=connection.id, **markup)
             except Exception:  # noqa: BLE001 - the text reply is already sent; a sticker is never retried
                 logger.info("Telegram sticker delivery unavailable")
         await db.execute(update(TelegramBusinessMessage).where(TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version).values(draft_status="sent", reply_message_id=sent["message_id"], draft_error_code=None, version=TelegramBusinessMessage.version + 1))

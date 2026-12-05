@@ -18,7 +18,11 @@ from app.core.models import AIRun, now
 from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .telegram_answer_format import MessageEntity, presented_answer_message
+from .telegram_answer_format import (
+    MessageEntity,
+    answer_trace_url,
+    presented_answer_message,
+)
 from .telegram_models import TelegramIntegration, TelegramPersonalJob
 from .telegram_personal import authorize
 from .telegram_transport import TelegramClient, TelegramError
@@ -186,8 +190,7 @@ class TurnProgress:
             return
         markup = {"inline_keyboard": [[{"text": "Остановить", "callback_data": f"{PREFIX}stop:{run.id}"}]]}
         self.delivery_status = "unknown"
-        if re.fullmatch(r"[A-Za-z0-9_]{1,64}", item.bot_username or ""):
-            self._trace_url = f"https://t.me/{item.bot_username}?startapp=run__{run.id}"
+        self._trace_url = answer_trace_url(item.bot_username, run.id)
         text, entities = presented_answer_message(WORKING, self._trace_url)
         try:
             authorize(item, "telegram.guest_reply" if self.guest else "telegram.notify_owner", external=True)

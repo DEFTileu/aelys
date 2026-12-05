@@ -51,6 +51,13 @@ def _inline_keyboard(value: Mapping[str, Any], *, allow_empty: bool = False) -> 
         if not isinstance(row, list) or not row or len(row) > 8:
             raise ValueError("inline keyboard rows must contain 1 to 8 buttons")
         for button in row:
+            buttons += 1
+            if buttons > 100:
+                raise ValueError("inline keyboard has too many buttons")
+            if (isinstance(button, dict) and set(button) == {"text", "url"}
+                    and button["text"] == "Как я ответил" and isinstance(button["url"], str)
+                    and re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{1,64}\?startapp=run__[0-9a-f-]{36}", button["url"])):
+                continue
             if not isinstance(button, dict) or set(button) != {"text", "callback_data"}:
                 raise ValueError("buttons must contain only text and callback_data")
             label, callback = button["text"], button["callback_data"]
@@ -64,9 +71,6 @@ def _inline_keyboard(value: Mapping[str, Any], *, allow_empty: bool = False) -> 
                 callback_size = 65
             if not 1 <= callback_size <= 64:
                 raise ValueError("callback_data must contain 1 to 64 UTF-8 bytes")
-            buttons += 1
-            if buttons > 100:
-                raise ValueError("inline keyboard has too many buttons")
     return dict(value)
 
 
@@ -371,8 +375,12 @@ class TelegramClient:
             raise TelegramError("invalid_response")
         return result
 
-    async def send_sticker(self, chat_id: int, file_id: str, *, business_connection_id: str) -> dict[str, Any]:
-        return await self._object("sendSticker", {"chat_id": chat_id, "sticker": file_id, "business_connection_id": business_connection_id})
+    async def send_sticker(self, chat_id: int, file_id: str, *, business_connection_id: str,
+                           reply_markup: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, "sticker": file_id, "business_connection_id": business_connection_id}
+        if reply_markup is not None:
+            payload["reply_markup"] = _inline_keyboard(reply_markup)
+        return await self._object("sendSticker", payload)
 
     async def send_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
         """Stream a partial reply into a private chat; it is only a preview until sendMessage."""

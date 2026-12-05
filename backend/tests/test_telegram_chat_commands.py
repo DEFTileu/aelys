@@ -11,7 +11,8 @@ from app.core.models import AIMessage, AIProvider, AIProviderSecret, AIRun
 from app.integrations import telegram_models
 from app.integrations import telegram_service as service
 from sqlalchemy import select, text
-from test_telegram_business import CUSTOMER, OWNER, PREFIX, ingest, message
+from test_telegram_answer_trace import delivered_card
+from test_telegram_business import CUSTOMER, OWNER, PREFIX, TOKEN, ingest, message
 from test_telegram_chat_send import ready
 
 pytest_plugins = ('test_telegram_business',)
@@ -84,7 +85,15 @@ async def test_ask_queue_is_durable_and_sends_once_as_owner_with_auto_reply_off(
     assert len(calls) == len(fake.edits) == 1
     assert not fake.sent
     assert fake.edits[0][0] == CUSTOMER
-    assert fake.edits[0][2] == {'business_connection_id': 'business-1', 'message_id': 21}
+    options = fake.edits[0][2]
+    assert (options["business_connection_id"], options["message_id"]) == ("business-1", 21)
+    button = options["reply_markup"]["inline_keyboard"][0][0]
+    assert button["text"] == "Как я ответил"
+    card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
+    assert (card["question"], card["answer"], card["model"]) == (
+        "что такое Elasticsearch", fake.edits[0][1].split("\n\n", 1)[1], "test-model",
+    )
+    await delivered_card(client, button["url"], token=TOKEN, user_id=CUSTOMER, status=401)
     assert fake.edits[0][1] == '/ask что такое Elasticsearch\n\nElasticsearch — поисковый движок для быстрого поиска и анализа данных.'
     assert (await jobs(sessions))[0].state == 'sent'
     await run_command(integration_id)
@@ -115,7 +124,7 @@ async def test_selected_quote_overrides_full_reply_and_stays_untrusted(setup, mo
 
 
 async def test_search_requires_actual_search_evidence_and_adds_sources(setup, monkeypatch):
-    _, sessions, fake, integration_id, calls, result = await configured(setup, monkeypatch)
+    client, sessions, fake, integration_id, calls, result = await configured(setup, monkeypatch)
     result.response.search_used = True
     result.response.sources = ('https://www.proxmox.com/en/',)
     await ingest(sessions, integration_id, command_update('/search Proxmox'), fake)
@@ -123,6 +132,11 @@ async def test_search_requires_actual_search_evidence_and_adds_sources(setup, mo
     assert calls[0][1]['web_search'] is True
     assert len(fake.edits) == 1 and 'https://www.proxmox.com/en/' in fake.edits[0][1]
     assert fake.edits[0][1].startswith('/search Proxmox\n\n') and not fake.sent
+    url = fake.edits[0][2]["reply_markup"]["inline_keyboard"][0][0]["url"]
+    card = await delivered_card(client, url, token=TOKEN, user_id=OWNER)
+    assert card["sources"] == [{"url": result.response.sources[0], "title": ""}]
+    await ingest(sessions, integration_id, message(4, "new text", kind="edited_business_message", message_id=21, sender=OWNER), fake)
+    await delivered_card(client, url, token=TOKEN, user_id=OWNER, status=404)
 
 
 async def test_search_without_evidence_only_notifies_owner_and_accounts_usage(setup, monkeypatch):

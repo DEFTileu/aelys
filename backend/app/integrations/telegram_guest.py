@@ -65,7 +65,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from .telegram_answer_format import TELEGRAM_ANSWER_STYLE, presented_answer_message
+from .telegram_answer_format import (
+    TELEGRAM_ANSWER_STYLE,
+    answer_trace_url,
+    presented_answer_message,
+)
 from .telegram_command_errors import error_code
 from .telegram_models import TelegramGuestJob, TelegramIntegration
 from .telegram_personal import authorize
@@ -595,11 +599,7 @@ async def _deliver_guest_reply(
         authorize(item, "telegram.guest_reply", external=True)
         token = decrypt_secret(item.encrypted_token)
         bot_username = item.bot_username
-        trace_url = (
-            f"https://t.me/{bot_username}?startapp=run__{answer_run_id}"
-            if answer_run_id is not None and re.fullmatch(r"[A-Za-z0-9_]{1,64}", bot_username or "")
-            else None
-        )
+        trace_url = answer_trace_url(bot_username, answer_run_id)
         await db.commit()
 
     formatted_text, entities = presented_answer_message(text_body, trace_url)

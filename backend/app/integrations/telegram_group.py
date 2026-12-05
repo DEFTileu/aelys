@@ -40,10 +40,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .telegram_answer_format import presented_answer_message
+from .telegram_answer_format import answer_trace_url, presented_answer_message
 from .telegram_models import TelegramGroup, TelegramGroupMessage, TelegramIntegration
 from .telegram_personal import authorize
 from .telegram_task_suggestions import lock_integration
+from .telegram_trace_steps import tool_step_recorder
 
 logger = logging.getLogger(__name__)
 _HISTORY_SCOPE = "telegram.group.history"
@@ -140,7 +141,7 @@ async def ingest_group_update(db: AsyncSession, item: TelegramIntegration, paylo
     if edited:
         await db.execute(update(TelegramGroupMessage).where(
             TelegramGroupMessage.group_id == group.id, TelegramGroupMessage.message_id == message_id,
-        ).values(body=text))
+        ).values(body=text, run_id=None))
         return None
 
     reply = mapping(message.get("reply_to_message"))
@@ -252,7 +253,7 @@ def _group_prompt(timezone: str, *, tools: bool) -> str:
     )
 
 
-async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGroup, message: TelegramGroupMessage) -> str:
+async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGroup, message: TelegramGroupMessage) -> tuple[str, str | None]:
     owner_id = item.owner_id
     provider = await db.scalar(select(AIProvider).where(
         AIProvider.owner_id == owner_id, AIProvider.enabled.is_(True), AIProvider.deleted_at.is_(None),
@@ -261,10 +262,10 @@ async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGr
     ).order_by(AIProvider.created_at).limit(1))
     secret = await db.get(AIProviderSecret, provider.id) if provider else None
     if not provider or not secret or secret.owner_id != owner_id:
-        return "AI недоступен. Владельцу нужно настроить провайдера."
+        return "AI недоступен. Владельцу нужно настроить провайдера.", None
     budget = await ai_api._remaining_monthly_budget(db, owner_id, provider)
     if budget <= 0:
-        return "Лимит AI на этот месяц исчерпан."
+        return "Лимит AI на этот месяц исчерпан.", None
 
     run = AIRun(owner_id=owner_id, conversation_id=group.conversation_id, provider_id=provider.id,
                 provider=provider.kind, model=item.model or "auto", status="running", started_at=now(),
@@ -316,13 +317,13 @@ async def _answer(db: AsyncSession, item: TelegramIntegration, group: TelegramGr
     try:
         async with asyncio.timeout(55):
             result = await run_tool_turn(service, UUID(run.id), request, messages, registry, context,
-                parse_call=ai_api._tool_call, max_steps=5, cancel_check=cancelled, on_usage=account)
-        run.status, run.model = "completed", result.model
-        return result.text.strip() or "Не удалось получить ответ. Попробуй уточнить вопрос."
+                parse_call=ai_api._tool_call, max_steps=5, on_event=tool_step_recorder(db, run.id), cancel_check=cancelled, on_usage=account)
+        run.status, run.model = ("completed" if result.text.strip() else "failed"), result.model
+        return (result.text.strip(), run.id) if result.text.strip() else ("Не удалось получить ответ. Попробуй уточнить вопрос.", None)
     except Exception:  # noqa: BLE001 - keep provider errors and participant text out of logs
         run.status = "failed"
         logger.info("Telegram group generation unavailable")
-        return "Не удалось получить ответ. Попробуй ещё раз."
+        return "Не удалось получить ответ. Попробуй ещё раз.", None
     finally:
         run.completed_at = now()
         await db.commit()
@@ -357,15 +358,16 @@ async def group_iteration(integration_id: str) -> bool:
             return False
         message, group = row
         key = (message.group_id, message.message_id)
+        original_body = message.body
         notice = message.reply_state == "notice"
         message.reply_state, message.claimed_at = "running", now()
         await db.commit()
         try:
-            reply = _NOTICE if notice else await _answer(db, item, group, message)
+            reply, generated_run = (_NOTICE, None) if notice else await _answer(db, item, group, message)
         except Exception:  # noqa: BLE001 - no exception or message content in logs
             await db.rollback()
             logger.info("Telegram group turn unavailable")
-            reply = "Не удалось получить ответ. Попробуй ещё раз."
+            reply, generated_run = "Не удалось получить ответ. Попробуй ещё раз.", None
 
         # Serialize against disabling, removal, or token rotation until delivery finishes.
         current = await lock_integration(db, integration_id)
@@ -377,7 +379,12 @@ async def group_iteration(integration_id: str) -> bool:
         if not current_group or current_group.integration_id != integration_id:
             return False
         authorize(current, "telegram.group.reply", external=True)
-        wire_text, entities = presented_answer_message(reply, None)
+        if saved.body != original_body or (generated_run and saved.run_id != generated_run):
+            saved.reply_state = "unknown"
+            await db.commit()
+            return False
+        url = answer_trace_url(current.bot_username, generated_run)
+        wire_text, entities = presented_answer_message(reply, url)
         try:
             async with asyncio.timeout(12):
                 async with service.TelegramClient(decrypt_secret(current.encrypted_token or "")) as client:
@@ -390,7 +397,8 @@ async def group_iteration(integration_id: str) -> bool:
                 insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
                 await db.execute(insert(TelegramGroupMessage).values(
                     group_id=key[0], message_id=sent_id, thread_id=saved.thread_id, sender_name="Aelys",
-                    body=wire_text, sent_at=now(), reply_to_id=saved.message_id, reply_state="none",
+                    body=reply if generated_run else wire_text, run_id=generated_run,
+                    sent_at=now(), reply_to_id=saved.message_id, reply_state="none",
                 ).on_conflict_do_nothing(index_elements=["group_id", "message_id"]))
             saved.reply_state = "sent"
         except Exception:  # noqa: BLE001 - a send may have succeeded remotely, so never retry it

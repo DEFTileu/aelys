@@ -107,6 +107,7 @@ class TelegramBusinessMessage(Owned):
     direction: Mapped[str] = mapped_column(String(16), default="inbound")
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     owner_note: Mapped[str | None] = mapped_column(EncryptedText())
+    draft_run_id: Mapped[str | None] = mapped_column(String(36), index=True)
     draft_text: Mapped[str | None] = mapped_column(EncryptedText())
     draft_status: Mapped[str] = mapped_column(String(24), default="none")
     draft_error_code: Mapped[str | None] = mapped_column(String(80))
@@ -276,7 +277,7 @@ class TelegramGroupMessage(Base):
     reply_state: Mapped[str] = mapped_column(String(16), default="none")
     queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    run_id: Mapped[str | None] = mapped_column(ForeignKey("ai_runs.id"))
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("ai_runs.id"), index=True)
 
 
 class TelegramAgentEnrollment(Base):
@@ -298,6 +299,7 @@ class TelegramAgentReply(Base):
     integration_id: Mapped[str] = mapped_column(ForeignKey("telegram_integrations.id", ondelete="CASCADE"))
     generation: Mapped[str] = mapped_column(String(36))
     rule_version: Mapped[int] = mapped_column(Integer)
+    delivered: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     claimed: Mapped[bool] = mapped_column(Boolean, default=False)
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

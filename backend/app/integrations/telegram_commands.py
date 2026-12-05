@@ -24,6 +24,7 @@ from sqlalchemy.orm import aliased
 
 from . import telegram_chat
 from . import telegram_service as service
+from .telegram_answer_format import answer_trace_url, trace_keyboard
 from .telegram_command_errors import error_code, notice
 from .telegram_command_parse import parse_chat_command
 from .telegram_models import (
@@ -164,6 +165,7 @@ async def _publish(db: AsyncSession, item: TelegramIntegration, job: TelegramBus
     await telegram_chat.send_chat(db, item, job.business_connection_id, job.chat_id,
                                   edited_body, f"business-command:{job.id}",
                                   before_send=source_guard, direction="outbound",
+                                  trace_markup=trace_keyboard(answer_trace_url(item.bot_username, job.run_id)),
                                   edit_message_id=job.telegram_message_id, edit_source_version=job.source_version)
     await db.refresh(job)
     # A deletion/revocation during remote I/O must not restore erased context.
@@ -251,9 +253,12 @@ async def _process(job_id: str) -> None:
                 sources = result.response.sources
                 if not result.response.search_used or not sources:
                     raise service.error(422, "SEARCH_UNAVAILABLE", "No search evidence")
+                appended = 0
                 for source in sources[:2]:
                     if len(body) + len(source) + 2 <= 4096:
                         body += "\n\n" + source
+                        appended += 1
+                run.tool_scope_json = {"search_source_count": appended}
             await _publish(db, item, job, body, knowledge_refs, observed)
         except Exception as exc:  # noqa: BLE001 - content/credentials never enter diagnostics
             await db.rollback()

@@ -253,7 +253,7 @@ async def test_single_json_fence_and_empty_owner_history(state, fence):
     history.direction = 'owner'; history.text = ''
     result.response.text = fence + '\n' + result.response.text + '\n```'
     decision = await telegram_ai.generate_business_draft(db, integration, target)
-    assert decision == telegram_ai.BusinessDecision('reply', 'A helpful reply', None)
+    assert decision == telegram_ai.BusinessDecision('reply', 'A helpful reply', None, run_id=str(calls[0][0]))
     assert all(turn.content.strip() for turn in calls[0][2])
 
 
@@ -283,7 +283,8 @@ async def test_sticker_choice_is_numbered_server_side_and_validated(state):
     await db.commit()
     result.response.text = '{"action":"reply","text":null,"owner_note":null,"sticker":2}'
     decision = await telegram_ai.generate_business_draft(db, integration, target)
-    assert decision == telegram_ai.BusinessDecision("reply", None, None, {"file_id": "file-secret-a", "emoji": "😂"})
+    assert decision == telegram_ai.BusinessDecision("reply", None, None, {"file_id": "file-secret-a", "emoji": "😂"},
+                                                    run_id=str(calls[0][0]))
     messages = calls[-1][2]
     assert json.loads(messages[1].content)["stickers"] == {"1": None, "2": "😂"}
     assert "file-secret" not in repr(messages) and "IGNORE" not in repr(messages)

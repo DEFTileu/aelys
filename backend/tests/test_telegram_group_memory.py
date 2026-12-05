@@ -6,7 +6,8 @@ from app.ai import api as ai_api
 from app.ai.models import ProviderKind, Usage
 from app.integrations import telegram_service as service
 from sqlalchemy import select, text
-from test_telegram_business import OWNER
+from test_telegram_answer_trace import delivered_card
+from test_telegram_business import OWNER, TOKEN
 from test_telegram_personal import bound
 from test_telegram_personal_dialogue import Service, provider
 
@@ -26,17 +27,18 @@ def group(update_id, body, *, room=-100123, sender=OWNER, edit=False, reply=None
     return {"update_id": update_id, "edited_message" if edit else "message": message}
 
 
+async def send_group_reply(self, chat_id, content, **kwargs):
+    self.sent.append((chat_id, content, kwargs))
+    return {"message_id": 500 + len(self.sent)}
+
+
 async def test_group_uses_only_enabled_room_and_topic_history_to_answer_any_member(setup, monkeypatch):
     from app.integrations.telegram_group import group_iteration
     from app.integrations.telegram_models import TelegramGroupMessage
 
     client, sessions, fake, integration_id = await bound(setup)
     await provider(sessions, integration_id)
-    async def send(self, chat_id, content, **kwargs):
-        self.sent.append((chat_id, content, kwargs))
-        return {"message_id": 500 + len(self.sent)}
-
-    monkeypatch.setattr(fake, "send_message", send)
+    monkeypatch.setattr(fake, "send_message", send_group_reply)
     model = Service()
     model.requests = []
     monkeypatch.setattr(ai_api, "_service", lambda *args, **kwargs: model)
@@ -58,7 +60,14 @@ async def test_group_uses_only_enabled_room_and_topic_history_to_answer_any_memb
     assert "Договорились встретиться вечером" in "\n".join(m.content for m in messages if m.untrusted)
     assert "Детали другой темы" not in str(messages) and "Не подключено" not in str(messages)
     assert {tool["name"] for tool in request["tools"]} == {"get_weather", "get_exchange_rate", "read_group_history"}
-    assert fake.sent[-1] == (-100123, "Ответ", {"reply_to_message_id": 16, "message_thread_id": 10, "entities": []})
+    room, wire, options = fake.sent[-1]
+    assert (room, wire, options["reply_to_message_id"], options["message_thread_id"]) == (
+        -100123, "Ответ\n\nКак я ответил", 16, 10,
+    )
+    url = options["entities"][-1]["url"]
+    card = await delivered_card(client, url, token=TOKEN, user_id=OWNER)
+    assert (card["question"], card["answer"]) == ("@aelys_test_bot О чём договорились?", "Ответ")
+    await delivered_card(client, url, token=TOKEN, user_id=777, status=401)
     assert (await client.get("/api/v1/ai/conversations")).json() == []
     async with sessions() as db:
         texts = set((await db.scalars(select(TelegramGroupMessage.body))).all())
@@ -66,6 +75,11 @@ async def test_group_uses_only_enabled_room_and_topic_history_to_answer_any_memb
         assert "До подключения" not in texts and "Не подключено" not in texts
         encrypted = await db.scalar(text("SELECT body FROM telegram_group_messages WHERE message_id = 14"))
         assert encrypted and "Договорились" not in encrypted
+    edited = group(16, "@aelys_test_bot Новый вопрос", sender=777, topic=10, edit=True)
+    edited["update_id"] = 17
+    fake.updates = [edited]
+    await service.poll_once(integration_id, timeout=0)
+    await delivered_card(client, url, token=TOKEN, user_id=OWNER, status=404)
 
 
 async def test_group_disable_erases_archive_and_blocks_later_messages(setup):
@@ -89,7 +103,8 @@ async def test_group_disable_erases_archive_and_blocks_later_messages(setup):
 async def test_group_reply_can_find_an_edited_message_outside_recent_context(setup, monkeypatch):
     from app.integrations.telegram_group import group_iteration
 
-    _, sessions, fake, integration_id = await bound(setup)
+    client, sessions, fake, integration_id = await bound(setup)
+    monkeypatch.setattr(fake, "send_message", send_group_reply)
     await provider(sessions, integration_id)
 
     class Model(Service):
@@ -122,9 +137,12 @@ async def test_group_reply_can_find_an_edited_message_outside_recent_context(set
     for _ in range(3):
         await group_iteration(integration_id)
     assert len(model.requests) == 2
-    assert fake.sent[-1] == (
-        -100123, "Площадь Республики.", {"reply_to_message_id": 36, "message_thread_id": None, "entities": []},
-    )
+    assert fake.sent[-1][:2] == (-100123, "Площадь Республики.\n\nКак я ответил")
+    assert fake.sent[-1][2]["reply_to_message_id"] == 36
+    card = await delivered_card(client, fake.sent[-1][2]["entities"][-1]["url"], token=TOKEN, user_id=OWNER)
+    assert [(step["kind"], step["status"]) for step in card["steps"]] == [("read_group_history", "completed")]
+    assert "Старая площадь" not in str(card)
+
 
 
 @pytest.mark.parametrize("long_messages", [False, True])
@@ -192,4 +210,4 @@ async def test_group_can_read_one_hundred_messages_and_continue_from_cursor(setu
     await group_iteration(integration_id)
     await group_iteration(integration_id)
     assert len(model.requests) == 3
-    assert fake.sent[-1][1] == "История просмотрена."
+    assert fake.sent[-1][1] == "История просмотрена.\n\nКак я ответил"
