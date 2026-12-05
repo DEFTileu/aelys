@@ -309,3 +309,80 @@ def test_complete_uuid_reference_and_adjacent_payment_number():
     ensure_safe_payload({"note_id": reference})
     with pytest.raises(SensitiveDataBlocked):
         ensure_safe_payload(f"{reference} 4111 1111 1111 1111")
+
+
+SENSITIVE_CATEGORY = dict(zip(SENSITIVE, [
+    "api_key", "credential", "credential", "credential", "credential", "bearer_token", "token", "token",
+    "private_key", "url_credentials", "jwt", "payment_card", "iban", "id_document", "email", "phone", None,
+], strict=True))
+
+
+@pytest.mark.parametrize("sensitive", [value for value in SENSITIVE if SENSITIVE_CATEGORY[value]])
+def test_classification_names_the_blocked_category_without_the_value(sensitive):
+    from app.ai.egress import (
+        SENSITIVE_CATEGORIES,
+        SensitiveDataBlocked,
+        classify_sensitive_payload,
+        ensure_safe_payload,
+    )
+
+    categories = classify_sensitive_payload({"text": "Summarize this: " + sensitive})
+    assert SENSITIVE_CATEGORY[sensitive] in categories and set(categories) <= SENSITIVE_CATEGORIES
+    with pytest.raises(SensitiveDataBlocked) as failure:
+        ensure_safe_payload({"text": "Summarize this: " + sensitive})
+    assert failure.value.categories == categories
+    assert str(failure.value) == str(SensitiveDataBlocked()) and sensitive not in str(failure.value)
+
+
+def test_known_secret_and_redacted_marker_categories():
+    from app.ai.egress import classify_sensitive_payload
+
+    assert classify_sensitive_payload("opaque value", known_secrets=("opaque",)) == ("known_secret",)
+    assert classify_sensitive_payload("[REDACTED] rest") == ("redacted_marker",)
+    assert classify_sensitive_payload({"text": "hello", "id": "7d62b931-7300-4825-9028-a257c236c883"}) == ()
+
+
+def test_diagnostics_are_closed_enums_and_message_never_changes():
+    from app.ai.egress import SensitiveDataBlocked, diagnose_sensitive_parts
+
+    blocked = SensitiveDataBlocked(categories=("phone", "secret-value"), sources=("prompt", "raw +77001234567"))
+    assert (blocked.categories, blocked.sources) == (("phone",), ("prompt",))
+    assert str(blocked) == str(SensitiveDataBlocked())
+    parts = [("chat_history", ["hello", "телефон: +7 (777) 123-45-67"]), ("incoming_message", "hi"),
+             ("raw +77001234567", "email: owner@example.test"), ("instructions", "sk-proj-synthetic123456789")]
+    assert diagnose_sensitive_parts(parts) == (("api_key", "phone"), ("chat_history", "instructions"))
+
+
+@pytest.mark.parametrize("location,source", [
+    ("system", "system_context"), ("assistant", "conversation_history"), ("tool", "tool_output"),
+    ("arguments", "tool_arguments"), ("schema", "tool_schema"), ("prompt", "prompt"),
+])
+def test_request_block_names_its_context_location(location, source):
+    from app.ai.egress import SensitiveDataBlocked, ensure_safe_request
+
+    secret = "sk-synthetic123456789"
+    tools = ()
+    if location == "tool":
+        messages = (ChatMessage("tool", '{"content": "' + secret + '"}', tool_call_id="call-1"),)
+    elif location == "arguments":
+        messages = (ChatMessage("assistant", "", tool_calls=(ToolCall("draft_mail", {"nested": [{"value": secret}]}, "call-1"),)),)
+    elif location == "schema":
+        messages = (ChatMessage("user", "hello"),)
+        tools = ({"name": "test", "description": secret},)
+    elif location == "prompt":
+        messages = (ChatMessage("user", "earlier"), ChatMessage("assistant", "ok"), ChatMessage("user", secret))
+    else:
+        messages = (ChatMessage(location, secret), ChatMessage("user", "hello"))
+    with pytest.raises(SensitiveDataBlocked) as failure:
+        ensure_safe_request(ProviderRequest("test-model", messages, tools=tools))
+    assert (failure.value.categories, failure.value.sources) == (("api_key",), (source,))
+
+
+async def test_stream_failure_event_carries_only_allowlisted_diagnostics():
+    adapter, transport = adapter_for(ClaudeAdapter)
+    model = ModelSpec(ProviderKind.CLAUDE, "test-model", frozenset(), 4096, Decimal(0), Decimal(0))
+    service = AIExecutionService([model], {ProviderKind.CLAUDE: adapter})
+    messages = (ChatMessage("system", "be brief"), ChatMessage("user", "call +7 (777) 123-45-67"))
+    events = "".join([event async for event in service.stream_sse(uuid4(), RoutingRequest(TaskKind.UNKNOWN), messages)])
+    assert '"provider_called":false,"sensitive_categories":["phone"],"sensitive_sources":["prompt"]' in events
+    assert "777" not in events and transport.payloads == []

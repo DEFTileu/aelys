@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from .context import fit_context
-from .egress import SensitiveDataBlocked, ensure_safe_request
+from .egress import SensitiveDataBlocked, blocked_details, ensure_safe_request
 from .errors import AIError, BudgetExceeded, ProviderError, RunCancelled, redact_error
 from .models import (
     ChatMessage,
@@ -174,7 +174,8 @@ class AIExecutionService:
         except RunCancelled:
             yield self._event("ai.run.cancelled", {"run_id": str(run_id)})
         except (AIError, BudgetExceeded) as exc:
-            yield self._event("ai.run.failed", {"run_id": str(run_id), "code": getattr(exc, "code", "AI_ERROR"), "message": redact_error(exc)})
+            details = blocked_details(exc) if isinstance(exc, SensitiveDataBlocked) else {}
+            yield self._event("ai.run.failed", {"run_id": str(run_id), "code": getattr(exc, "code", "AI_ERROR"), "message": redact_error(exc), **details})
         except Exception as exc:  # noqa: BLE001 - untrusted adapters terminate runs through redacted events
             yield self._event("ai.run.failed", {"run_id": str(run_id), "code": "AI_ERROR", "message": redact_error(exc)})
 

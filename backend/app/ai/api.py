@@ -64,7 +64,7 @@ from .chat_support import (
 )
 from .crypto import decrypt_secret, encrypt_secret
 from .defaults import FEATURES, stored_defaults
-from .egress import SensitiveDataBlocked
+from .egress import SensitiveDataBlocked, blocked_details
 from .errors import (
     BudgetExceeded,
     PolicyDenied,
@@ -960,7 +960,11 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                     return current
 
                 tool_request = RoutingRequest(TaskKind.TOOL_ACTION, required_capabilities=frozenset({Capability.TOOL_CALLING}), privacy=PrivacyClass.PERSONAL, manual_model=requested_model, request_budget=min(Decimal(100), remaining_budget), effort=(item.tool_scope_json or {}).get("effort"))
+                provider_used = False
+
                 async def account_tool_usage(cost: Decimal, input_tokens: int, output_tokens: int) -> None:
+                    nonlocal provider_used
+                    provider_used = True
                     item.cost_estimate = max(item.cost_estimate, cost)
                     item.token_counts = {'input': input_tokens, 'output': output_tokens}
                     await db.commit()
@@ -982,7 +986,9 @@ async def run_events(run_id:str,principal=Depends(current_principal),credentials
                     await db.commit()
                     code = "SENSITIVE_DATA_BLOCKED" if isinstance(error, SensitiveDataBlocked) else "POLICY_DENIED" if isinstance(error, (PolicyDenied, ToolValidationError)) else "TOOL_ERROR"
                     message = str(error) if isinstance(error, SensitiveDataBlocked) else "AI tool call was not authorized" if code == "POLICY_DENIED" else "AI tool execution failed"
-                    yield await emit("ai.run.failed", {"run_id": run_id, "code": code, "message": message})
+                    # A later tool step can be blocked after an earlier step reached the provider.
+                    details = blocked_details(error, provider_called=provider_used) if isinstance(error, SensitiveDataBlocked) else {}
+                    yield await emit("ai.run.failed", {"run_id": run_id, "code": code, "message": message, **details})
                     return
                 finally:
                     if not turn.done():
