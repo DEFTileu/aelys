@@ -158,7 +158,7 @@ async def _send_owner(
         raise RuntimeError('Telegram status delivery unknown')
     async with TelegramClient(token) as client:
         for index, (chunk, entities) in enumerate(chunks):
-            markup = {'reply_markup': reply_markup} if reply_markup and index == len(chunks) - 1 else {}
+            markup: dict[str, Any] = {'reply_markup': reply_markup} if reply_markup and index == len(chunks) - 1 else {}
             if entities:
                 await client.send_message(chat_id, chunk, entities=entities, **markup)
             else:

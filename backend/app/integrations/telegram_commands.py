@@ -10,6 +10,7 @@ import json
 import logging
 from datetime import timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID, uuid4
 
 from app.ai import api as ai_api
@@ -140,8 +141,9 @@ async def _notify(item_id: str, code: str, command_id: str | None = None, *, run
         authorize(item, "telegram.notify_owner", external=True)
         text = notice(code, command_id)
         keyboard = trace_keyboard(answer_trace_url(item.bot_username, run_id))
+        markup: dict[str, Any] = {"reply_markup": keyboard} if keyboard else {}
         async with service.TelegramClient(decrypt_secret(item.encrypted_token)) as client:
-            await client.send_message(item.owner_telegram_id, text, **({"reply_markup": keyboard} if keyboard else {}))
+            await client.send_message(item.owner_telegram_id, text, **markup)
 
 
 async def _publish(db: AsyncSession, item: TelegramIntegration, job: TelegramBusinessCommand,
