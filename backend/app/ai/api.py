@@ -96,6 +96,7 @@ from .owner_trigger_tools import owner_trigger_request, register_owner_trigger
 from .policy import ServerPolicyEngine
 from .providers import ClaudeAdapter, OpenRouterAdapter
 from .router import supports_tool_calling
+from .run_events import next_run_event_sequence
 from .secrets import AuthenticatedStreamCipher, SecretRef, SecretStore
 from .tools import ToolDescriptor, ToolRegistry, write_identity
 from .trigger_management import management_request, register_management
@@ -270,7 +271,7 @@ async def _persist_event(db: AsyncSession, run_id: str, wire: str) -> str:
         payload = json.loads(raw_data)
     except json.JSONDecodeError:
         payload = {"message": "redacted event payload unavailable"}
-    sequence = int((await db.execute(select(func.max(AIRunEvent.sequence)).where(AIRunEvent.run_id == run_id))).scalar() or 0) + 1
+    sequence = await next_run_event_sequence(db, run_id)
     event_id = f"{run_id}:{sequence}"
     db.add(AIRunEvent(id=uid(), run_id=run_id, sequence=sequence, event_id=event_id, event_type=event_type, payload=payload))
     await db.flush()

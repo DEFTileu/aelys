@@ -5,8 +5,8 @@ from typing import Any, Literal
 
 from app.ai.chat_history import HISTORY_TOOL
 from app.ai.egress import SensitiveDataBlocked, blocked_details
+from app.ai.run_events import next_run_event_sequence
 from app.core.models import AIRunEvent
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .telegram_command_errors import safe_code
@@ -38,9 +38,7 @@ _LOCAL_FAILURES = frozenset({"SENSITIVE_DATA_BLOCKED", "PROVIDER_REQUIRED", "BUD
 
 
 async def _append(db: AsyncSession, run_id: str, kind: str, payload: dict[str, Any]) -> None:
-    # Other writers (the Web stream, the tool recorder) share this sequence.
-    latest = await db.scalar(select(func.max(AIRunEvent.sequence)).where(AIRunEvent.run_id == run_id))
-    sequence = int(latest or 0) + 1
+    sequence = await next_run_event_sequence(db, run_id)
     db.add(AIRunEvent(run_id=run_id, sequence=sequence, event_id=f"{run_id}:{sequence}",
                       event_type=kind, payload=payload))
     await db.flush()
