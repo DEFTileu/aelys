@@ -8,3 +8,11 @@ Conventional Commits, validation before commits, staging, and pull requests.
 Preserve other agents' working-tree changes. Keep full Claude/Codex sessions and
 credentials local to the Mac runtime. Never bypass policy, sandbox, provenance,
 or fail-closed vendor-execution gates.
+
+## macOS apps
+
+Keep exactly two Aelys apps on this Mac: the production app at
+`~/Applications/Aelys.app` (installed only from fresh `main` with
+`scripts/build-mac-app.sh --install`) and one dev/test app. Never leave extra
+`Aelys*.app` copies or backups in worktrees (`target/release/bundle`,
+`output/app-backups`); move stale ones to the Trash after a build.

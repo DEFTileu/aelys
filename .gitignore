@@ -39,3 +39,5 @@ packages/android-focus-guard/android/.gradle/
 
 # Owner contacts baked into the companion firmware; the repo is public.
 firmware/companion/**/*.local.h
+# Local copy of the owner's companion design project; it shows the owner's phone and Telegram.
+firmware/companion/design/
