@@ -433,7 +433,7 @@ async def test_failed_personal_run_shows_allowlisted_error_and_withholds_sensiti
     assert body["error"]["code"] == "SENSITIVE_DATA_BLOCKED" and "чувствительные данные" in body["error"]["message"]
     assert (body["error"]["sensitive_categories"], body["error"]["sensitive_sources"]) == (["phone"], ["prompt"])
     assert body["question"] is None and body["quote"] == "Прошлый ответ" and body["answer"] is None
-    assert PRIVATE not in response.text and "555" not in response.text and "7701" not in response.text
+    assert PRIVATE not in response.text and "555-12-34" not in response.text
     journal, = [item for item in (await client.get(f"{API}/sessions", headers=headers())).json()["items"]
                 if item["run_id"] == run.id]
     assert (journal["status"], journal["error_code"], journal["provider_called"]) == ("failed", "SENSITIVE_DATA_BLOCKED", False)

@@ -209,4 +209,7 @@ async def test_delivered_card_requires_current_grants(store, monkeypatch):
         assert (card["question"], card["answer"]) == ("saved instruction", "private answer")
         async with sessions.begin() as db:
             (await db.get(AIConversation, "chat")).tool_scope_json = {"scopes": []}
-        await delivered_card(client, urls[0], token="original token", user_id=111, status=404)
+        # Revoked grants uncertify the delivered pair: the run stays inspectable without its text.
+        card = await delivered_card(client, urls[0], token="original token", user_id=111)
+        assert (card["question"], card["answer"]) == (None, None)
+        assert "private answer" not in str(card) and "saved instruction" not in str(card)

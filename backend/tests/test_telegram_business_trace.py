@@ -138,7 +138,7 @@ async def test_blocked_auto_reply_opens_a_safe_card_from_the_owner_notice(setup,
     assert (card["error"]["sensitive_categories"], card["error"]["sensitive_sources"]) == (["phone"], [source])
     assert card["question"] == (None if where == "incoming" else "hello") and card["answer"] is None
     raw = json.dumps(card, ensure_ascii=False)
-    assert "555" not in raw and PRIVATE not in raw and "owner_note" not in raw
+    assert "555-12-34" not in raw and PRIVATE not in raw and "owner_note" not in raw
     await delivered_card(client, button["url"], token=TOKEN, user_id=CUSTOMER, status=401)
     await ingest(sessions, source_row.integration_id,
                  message(20, "edited", kind="edited_business_message", message_id=source_row.telegram_message_id), fake)

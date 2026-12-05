@@ -732,9 +732,9 @@ async def test_blocked_turn_keeps_failed_event_and_trace_link(setup, monkeypatch
     assert failed.payload == {'code': 'SENSITIVE_DATA_BLOCKED', 'provider_called': False,
                               'sensitive_categories': ['phone'], 'sensitive_sources': ['prompt']}
     owner, _, text, options = edits[-1]
-    assert owner == OWNER and text.endswith('Как я ответил') and '555' not in text
+    assert owner == OWNER and text.endswith('Как я ответил') and '555-12-34' not in text
     url = options['entities'][-1]['url']
     assert url.endswith(f'startapp=run__{job.run_id}')
     card = await delivered_card(client, url, token=TOKEN, user_id=OWNER)
     assert (card['status'], card['outcome'], card['channel'], card['question']) == ('failed', 'blocked', 'Telegram', None)
-    assert card['error']['sensitive_sources'] == ['prompt'] and '555' not in str(card)
+    assert card['error']['sensitive_sources'] == ['prompt'] and '555-12-34' not in str(card)

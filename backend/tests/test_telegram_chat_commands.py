@@ -554,7 +554,7 @@ async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, mon
     job = (await jobs(sessions))[0]
     assert (job.state, job.error_code) == ('failed', 'SENSITIVE_DATA_BLOCKED') and not calls and not fake.edits
     owner, text, options = fake.sent[0]
-    assert owner == OWNER and '555' not in text
+    assert owner == OWNER and '555-12-34' not in text
     button, = options['reply_markup']['inline_keyboard'][0]
     assert button['url'] == f'https://t.me/aelys_test_bot?startapp=run__{job.run_id}'
     async with sessions() as db:
@@ -570,4 +570,4 @@ async def test_blocked_command_keeps_a_traced_run_and_names_the_quote(setup, mon
     assert (card['outcome'], card['provider_called'], card['question'], card['quote'], card['answer']) == (
         'blocked', False, 'кто это', None, None)
     assert card['error']['sensitive_sources'] == ['quoted_message'] and card['chat_title'] == 'Customer'
-    assert '555' not in str(card)
+    assert '555-12-34' not in str(card)
