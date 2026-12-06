@@ -253,8 +253,17 @@ async def _process(job_id: str) -> None:
                         provider_id=provider.id, provider=provider.kind, model=item.model or "auto",
                         status="running", started_at=now(), tool_scope_json={})
             db.add(run)
-            job.run_id = run.id
             await db.flush()
+            attached = await db.execute(update(TelegramBusinessCommand).where(
+                TelegramBusinessCommand.id == job.id,
+                TelegramBusinessCommand.state == "running",
+                TelegramBusinessCommand.version == job.version,
+                TelegramBusinessCommand.deleted_at.is_(None),
+            ).values(run_id=run.id).returning(TelegramBusinessCommand.id).execution_options(synchronize_session=False))
+            if attached.scalar_one_or_none() is None:
+                await db.rollback()
+                raise service.error(409, "COMMAND_STALE", "Command changed before execution")
+            job.run_id = run.id
             await record_run_started(db, run.id, provider=provider.kind, model=run.model, history_message_count=len(history))
             await db.commit()
             try:
@@ -286,24 +295,32 @@ async def _process(job_id: str) -> None:
             await _publish(db, item, job, body, knowledge_refs, observed)
         except Exception as exc:  # noqa: BLE001 - content/credentials never enter diagnostics
             await db.rollback()
-            current = await db.get(TelegramBusinessCommand, job_id, populate_existing=True)
-            if current:
-                code = error_code(exc)
-                current.state = "unknown" if code == "TELEGRAM_DELIVERY_UNKNOWN" else "failed"
-                current.error_code = code
-                current.finished_at = now()
-                current.version += 1
-                if current.run_id:
-                    await db.execute(update(AIRun).where(AIRun.id == current.run_id, AIRun.status == "running").values(status="failed", completed_at=now()))
-                    if isinstance(exc, SensitiveDataBlocked):
-                        # Name the command input that holds the data, including configured credentials.
-                        categories, sources = diagnose_sensitive_parts(parts, known_secrets=known_secrets)
-                        exc = SensitiveDataBlocked(categories=(*categories, *exc.categories), sources=sources or exc.sources)
-                    await record_run_failed(db, current.run_id, code, provider_called=provider_called, error=exc)
+            code = error_code(exc)
+            next_state = "unknown" if code == "TELEGRAM_DELIVERY_UNKNOWN" else "failed"
+            transitioned = (await db.execute(update(TelegramBusinessCommand).where(
+                TelegramBusinessCommand.id == job_id,
+                TelegramBusinessCommand.state == "running",
+            ).values(state=next_state, error_code=code, finished_at=now(),
+                     version=TelegramBusinessCommand.version + 1)
+                .returning(TelegramBusinessCommand.run_id).execution_options(synchronize_session=False))).one_or_none()
+            if transitioned is not None:
+                failed_run_id = transitioned[0]
+                if failed_run_id:
+                    updated_run = await db.execute(update(AIRun).where(
+                        AIRun.id == failed_run_id, AIRun.status == "running",
+                    ).values(status="failed", completed_at=now())
+                        .returning(AIRun.id).execution_options(synchronize_session=False))
+                    if updated_run.scalar_one_or_none() is not None:
+                        if isinstance(exc, SensitiveDataBlocked):
+                            # Name the command input that holds the data, including configured credentials.
+                            categories, sources = diagnose_sensitive_parts(parts, known_secrets=known_secrets)
+                            exc = SensitiveDataBlocked(categories=(*categories, *exc.categories),
+                                                       sources=sources or exc.sources)
+                        await record_run_failed(db, failed_run_id, code, provider_called=provider_called, error=exc)
                 await db.commit()
                 try:
                     logger.warning("Telegram command failed code=%s command_id=%s", code, job_id)
-                    await _notify(integration_id, code, job_id, run_id=current.run_id)
+                    await _notify(integration_id, code, job_id, run_id=failed_run_id)
                 except Exception:  # noqa: BLE001 - notice failure cannot replay a command
                     logger.info("Telegram command owner notice unavailable")
 

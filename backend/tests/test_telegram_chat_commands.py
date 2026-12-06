@@ -701,3 +701,58 @@ async def test_edited_running_command_marks_linked_run_failed_with_stale_and_kee
     assert final_run.status == 'failed' and final_run.completed_at is not None
     assert final_run.cost_estimate == Decimal('0.005') and final_run.token_counts == {'input': 20, 'output': 10}
     assert events == [('ai.run.failed', {'code': 'COMMAND_STALE', 'provider_called': True})]
+
+
+async def test_edit_during_connection_check_prevents_orphaned_running_run(setup, monkeypatch):
+    _, sessions, fake, integration_id, calls, _ = await configured(setup, monkeypatch)
+    await ingest(sessions, integration_id, command_update('/search weather'), fake)
+    original = fake.get_business_connection
+    edited_once = False
+
+    async def edit_during_check(self, connection_id):
+        nonlocal edited_once
+        result = await original(self, connection_id)
+        if not edited_once:
+            edited_once = True
+            edited = command_update('/search changed while checking', update_id=4)
+            edited['edited_business_message'] = edited.pop('business_message')
+            await ingest(sessions, integration_id, edited, fake)
+        return result
+
+    monkeypatch.setattr(fake, 'get_business_connection', edit_during_check)
+    await run_command(integration_id)
+    assert edited_once and not calls and not fake.edits
+    job = (await jobs(sessions))[0]
+    assert (job.state, job.error_code, job.run_id) == ('failed', 'COMMAND_STALE', None)
+    async with sessions() as db:
+        assert list(await db.scalars(select(AIRun))) == []
+
+
+async def test_edit_before_late_provider_error_keeps_command_stale_and_single_failure_event(setup, monkeypatch):
+    from app.ai.errors import ProviderError
+    from app.core.models import AIRunEvent
+
+    _, sessions, fake, integration_id, _, _ = await configured(setup, monkeypatch)
+    await ingest(sessions, integration_id, command_update('/search weather'), fake)
+
+    class LateFailingService:
+        last_provider_called = True
+
+        async def complete(self, *args, **kwargs):
+            edited = command_update('/search changed mid-flight', update_id=4)
+            edited['edited_business_message'] = edited.pop('business_message')
+            await ingest(sessions, integration_id, edited, fake)
+            raise ProviderError('upstream failure', http_status=503)
+
+    monkeypatch.setattr(ai_api, '_service', lambda *args, **kwargs: LateFailingService())
+    await run_command(integration_id)
+    job = (await jobs(sessions))[0]
+    assert (job.state, job.error_code) == ('failed', 'COMMAND_STALE') and job.run_id is not None
+    assert not fake.edits and not fake.sent
+    async with sessions() as db:
+        run = await db.get(AIRun, job.run_id)
+        events = [(row.event_type, row.payload) for row in await db.scalars(
+            select(AIRunEvent).where(AIRunEvent.run_id == job.run_id).order_by(AIRunEvent.sequence))]
+    assert run is not None and run.status == 'failed' and run.completed_at is not None
+    failed_events = [payload for kind, payload in events if kind == 'ai.run.failed']
+    assert failed_events == [{'code': 'COMMAND_STALE'}]
