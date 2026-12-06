@@ -51,6 +51,7 @@ PUBLIC_ROUTES = {
     ('GET', '/api/v1/calendar/google/authorize'),
     ('GET', '/api/v1/calendar/google/callback'),
     # Data uses separate Telegram initData authentication, outside current_principal.
+    ('GET', '/api/v1/telegram/answer-trace/sessions'),
     ('GET', '/api/v1/telegram/answer-trace/{run_id}'),
     # The Mini App shell and its explicit assets are public.
     ('GET', '/telegram/answer-trace'),
