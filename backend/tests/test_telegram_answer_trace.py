@@ -317,6 +317,7 @@ async def test_static_routes_have_scoped_telegram_web_framing(trace_db, monkeypa
     client, _, _, _ = trace_db
     files = {
         PAGE: ("index.html", "text/html", "<!doctype html><title>Trace</title>"),
+        f"{PAGE}/": ("index.html", "text/html", "<!doctype html><title>Trace</title>"),
         f"{PAGE}/app.js": ("app.js", "javascript", "console.log('trace');"),
         f"{PAGE}/style.css": ("style.css", "text/css", "body { margin: 0; }"),
     }

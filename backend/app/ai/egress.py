@@ -36,28 +36,37 @@ class SensitiveDataBlocked(AIError):
         self.sources = tuple(sorted(set(sources) & SENSITIVE_SOURCES))
 
 
-_PATTERNS = tuple((category, re.compile(pattern, re.IGNORECASE)) for category, pattern in (
-    ("api_key", r"\bsk-[\w-]{8,}"),
-    ("token", r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{10,})"),
-    ("token", r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),
-    ("private_key", r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
-    ("bearer_token", r"\bbearer\s+[A-Za-z0-9._~+/-]+"),
-    ("jwt", r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-    # Also recognizes JSON keys, quoted values, and Russian labels.
-    ("credential", r'''["']?(?:api[_ -]?key|(?:access[_ -]?|refresh[_ -]?|auth[_ -]?)?token|secret|password|passwd|pwd|пароль|токен|секрет)["']?\s*[:=]\s*["']?[^\s"',}\]]+'''),
-    ("url_credentials", r"\b[a-z][a-z0-9+.-]*://[^\s/:]+:[^\s/@]+@"),
-    ("email", r"\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+\b"),
-    ("phone", r"\+\d[\d ()-]{8,}\d\b"),
-    ("phone", r"(?:\b(?:phone|mobile|telephone|телефон)\b)\s*[:=]\s*[\d+][\d ()-]{6,}\d"),
-    ("id_document", r"(?:\b(?:iin|ssn|passport|иин|паспорт)\b)\s*[:=]\s*[A-ZА-Я0-9][A-ZА-Я0-9 -]{4,}"),
-    # Retrieval already redacts some raw secrets. Do not silently send the
-    # remainder of that request under the owner's whole-request block policy.
-    ("redacted_marker", r"\[REDACTED\]"),
-))
+_PATTERNS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = tuple(
+    (category, re.compile(pattern, re.IGNORECASE), needles)
+    for category, pattern, needles in (
+        ("api_key", r"\bsk-[\w-]{8,}", ("sk-",)),
+        ("token", r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{10,})", ()),
+        ("token", r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b", (":",)),
+        ("private_key", r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", ("private key-----",)),
+        ("bearer_token", r"\bbearer\s+[A-Za-z0-9._~+/-]+", ("bearer",)),
+        ("jwt", r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", ("eyj",)),
+        # Also recognizes JSON keys, quoted values, and Russian labels.
+        ("credential", r'''["']?(?:api[_ -]?key|(?:access[_ -]?|refresh[_ -]?|auth[_ -]?)?token|secret|password|passwd|pwd|пароль|токен|секрет)["']?\s*[:=]\s*["']?[^\s"',}\]]+''', ()),
+        ("url_credentials", r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/:]+:[^\s/@]+@", ("://", "@")),
+        # Bounded per RFC 5321 (64-char local part, 63-char labels) so large base64 payloads stay linear.
+        ("email", r"\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63})+\b", ("@",)),
+        ("phone", r"\+\d[\d ()-]{8,}\d\b", ("+",)),
+        ("phone", r"(?:\b(?:phone|mobile|telephone|телефон)\b)\s*[:=]\s*[\d+][\d ()-]{6,}\d", ()),
+        ("id_document", r"(?:\b(?:iin|ssn|passport|иин|паспорт)\b)\s*[:=]\s*[A-ZА-Я0-9][A-ZА-Я0-9 -]{4,}", ()),
+        # Retrieval already redacts some raw secrets. Do not silently send the
+        # remainder of that request under the owner's whole-request block policy.
+        ("redacted_marker", r"\[REDACTED\]", ("[redacted]",)),
+    )
+)
 _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
 _UUID4 = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.IGNORECASE)
 _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _LABEL = re.compile(r"(?:api[_ -]?key|(?:access[_ -]?|refresh[_ -]?|auth[_ -]?)?token|secret|password|passwd|pwd|пароль|токен|секрет)", re.IGNORECASE)
+_PAIR_LABEL = re.compile(
+    r"(?:api[_ -]?key|(?:access[_ -]?|refresh[_ -]?|auth[_ -]?)?token|secret|password|passwd|pwd|пароль|токен|секрет"
+    r"|phone|mobile|telephone|телефон|iin|ssn|passport|иин|паспорт)",
+    re.IGNORECASE,
+)
 
 
 def _iban(normalized: str) -> bool:
@@ -86,9 +95,18 @@ def _card(normalized: str) -> bool:
 
 
 def _text_categories(text: str, known_secrets: tuple[str, ...]) -> set[str]:
-    normalized = unicodedata.normalize("NFKC", text)
-    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Cf")
-    found = {category for category, pattern in _PATTERNS if pattern.search(normalized)}
+    if text.isascii():
+        normalized = text
+    else:
+        normalized = unicodedata.normalize("NFKC", text)
+        normalized = "".join(char for char in normalized if unicodedata.category(char) != "Cf")
+    lower = normalized.lower()
+    found: set[str] = set()
+    for category, pattern, needles in _PATTERNS:
+        if needles and not all(needle in lower for needle in needles):
+            continue
+        if pattern.search(normalized):
+            found.add(category)
     if any(secret and secret in text for secret in known_secrets):
         found.add("known_secret")
     if _iban(normalized):
@@ -102,12 +120,14 @@ def _collect(value: Any, known_secrets: tuple[str, ...], found: set[str]) -> Non
     if isinstance(value, str):
         found |= _text_categories(value, known_secrets)
         # Tool arguments may contain JSON unicode escapes hiding a token.
-        try:
-            decoded = json.loads(value)
-        except (ValueError, RecursionError):
-            return
-        if decoded != value:
-            _collect(decoded, known_secrets, found)
+        stripped = value.lstrip()
+        if stripped and stripped[0] in '{["':
+            try:
+                decoded = json.loads(value)
+            except (ValueError, RecursionError):
+                return
+            if decoded != value:
+                _collect(decoded, known_secrets, found)
     elif isinstance(value, Mapping):
         for key, item in value.items():
             # JSON Schema property names describe possible user data. A field
@@ -117,7 +137,7 @@ def _collect(value: Any, known_secrets: tuple[str, ...], found: set[str]) -> Non
                 _collect(str(key), known_secrets, found)
             # Scanning the key/value pair also recognizes structured secrets
             # whose value has no vendor-specific prefix.
-            if isinstance(item, (str, int, float)):
+            if isinstance(item, (str, int, float)) and isinstance(key, str) and _PAIR_LABEL.fullmatch(key):
                 found |= _text_categories(f"{key}={item}", known_secrets)
             # Preserve the label across nested objects and arrays: the
             # payload may represent a credential as {password: {value: ...}}.

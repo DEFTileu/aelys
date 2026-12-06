@@ -386,3 +386,14 @@ async def test_stream_failure_event_carries_only_allowlisted_diagnostics():
     events = "".join([event async for event in service.stream_sse(uuid4(), RoutingRequest(TaskKind.UNKNOWN), messages)])
     assert '"provider_called":false,"sensitive_categories":["phone"],"sensitive_sources":["prompt"]' in events
     assert "777" not in events and transport.payloads == []
+
+
+def test_large_base64_payload_scans_in_linear_time():
+    import time
+
+    from app.ai.egress import classify_sensitive_payload
+
+    blob = ("AbCdEfGh/+012345" * 16_000)  # 256 KB of base64-like characters without '@'
+    started = time.perf_counter()
+    assert classify_sensitive_payload({"type": "base64", "data": blob}) == ()
+    assert time.perf_counter() - started < 1.0

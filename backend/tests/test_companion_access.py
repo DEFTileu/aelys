@@ -55,6 +55,7 @@ PUBLIC_ROUTES = {
     ('GET', '/api/v1/telegram/answer-trace/{run_id}'),
     # The Mini App shell and its explicit assets are public.
     ('GET', '/telegram/answer-trace'),
+    ('GET', '/telegram/answer-trace/'),
     ('GET', '/telegram/answer-trace/app.js'),
     ('GET', '/telegram/answer-trace/style.css'),
 }

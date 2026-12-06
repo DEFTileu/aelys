@@ -54,7 +54,7 @@ from .telegram_trace_steps import TOOL_LABELS
 
 PAGE = "/telegram/answer-trace"
 API_PREFIX = "/api/v1" + PAGE
-STATIC_PATHS = frozenset({PAGE, f"{PAGE}/app.js", f"{PAGE}/style.css"})
+STATIC_PATHS = frozenset({PAGE, f"{PAGE}/", f"{PAGE}/app.js", f"{PAGE}/style.css"})
 STATIC_DIR = Path(__file__).with_name("answer_trace_static")
 MAX_AGE = 3600
 _MILLISECOND = timedelta(milliseconds=1)
@@ -528,6 +528,7 @@ async def answer_trace(
 
 
 @static_router.get(PAGE, response_class=FileResponse)
+@static_router.get(f"{PAGE}/", response_class=FileResponse)
 async def answer_trace_page() -> FileResponse:
     return _static_file("index.html", "text/html")
 
