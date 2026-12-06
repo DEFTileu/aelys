@@ -308,8 +308,8 @@ async def _process(job_id: str) -> None:
                     logger.info("Telegram command owner notice unavailable")
 
 
-async def _fail_interrupted_runs(db: AsyncSession, run_ids: Sequence[str | None]) -> None:
-    """Finalize linked command runs left running after a timeout or crash, keeping recorded charges."""
+async def fail_command_runs(db: AsyncSession, run_ids: Sequence[str | None], code: str = "COMMAND_INTERRUPTED") -> None:
+    """Finalize linked command runs left running after interruption or invalidation, keeping charges."""
     for run_id in run_ids:
         if not run_id:
             continue
@@ -319,7 +319,7 @@ async def _fail_interrupted_runs(db: AsyncSession, run_ids: Sequence[str | None]
         run.status = "failed"
         run.completed_at = now()
         called = True if (run.cost_estimate or run.token_counts) else None
-        await record_run_failed(db, run.id, "COMMAND_INTERRUPTED", provider_called=called)
+        await record_run_failed(db, run.id, code, provider_called=called)
 
 
 async def command_iteration(integration_id: str) -> None:
@@ -331,7 +331,7 @@ async def command_iteration(integration_id: str) -> None:
             TelegramBusinessCommand.started_at < now() - timedelta(minutes=3),
         ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now(), version=TelegramBusinessCommand.version + 1)
             .returning(TelegramBusinessCommand.run_id).execution_options(synchronize_session=False))).scalars().all()
-        await _fail_interrupted_runs(db, abandoned)
+        await fail_command_runs(db, abandoned, "COMMAND_INTERRUPTED")
         item = await db.get(TelegramIntegration, integration_id)
         if not item or not item.enabled or not item.encrypted_token or not item.owner_telegram_id:
             await db.commit()
@@ -359,5 +359,5 @@ async def command_iteration(integration_id: str) -> None:
                     TelegramBusinessCommand.id == job_id, TelegramBusinessCommand.state == "running",
                 ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now())
                     .returning(TelegramBusinessCommand.run_id).execution_options(synchronize_session=False))).scalars().all()
-                await _fail_interrupted_runs(db, timed_out)
+                await fail_command_runs(db, timed_out, "COMMAND_INTERRUPTED")
                 await db.commit()

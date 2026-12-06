@@ -656,3 +656,48 @@ async def test_interrupted_command_finalizes_running_ai_run_and_keeps_charges(se
                                 token=TOKEN, user_id=OWNER)
     assert (card['status'], card['outcome'], card['provider_called']) == ('failed', 'failed', True)
     assert card['error']['code'] == 'COMMAND_INTERRUPTED' and card['usage']['input_tokens'] == 20
+
+
+async def test_edited_running_command_marks_linked_run_failed_with_stale_and_keeps_charges(setup, monkeypatch):
+    import asyncio
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from app.core.models import AIConversation, AIRunEvent
+    from app.integrations import telegram_commands as commands
+
+    _, sessions, fake, integration_id, _, _ = await configured(setup, monkeypatch)
+    await ingest(sessions, integration_id, command_update('/search weather'), fake)
+    job = (await jobs(sessions))[0]
+    async with sessions.begin() as db:
+        chat = AIConversation(owner_id=job.owner_id, title='TelegramBusinessCommand', deleted_at=service.now(), tool_scope_json={})
+        db.add(chat)
+        await db.flush()
+        run = AIRun(owner_id=job.owner_id, conversation_id=chat.id, provider='claude', model='test-model',
+                    status='running', started_at=service.now() - timedelta(minutes=5),
+                    token_counts={'input': 20, 'output': 10}, cost_estimate=Decimal('0.005'))
+        db.add(run)
+        await db.flush()
+        saved_job = await db.get(telegram_models.TelegramBusinessCommand, job.id)
+        saved_job.run_id = run.id
+        run_id = run.id
+
+    async def edit_then_timeout(_job_id: str) -> None:
+        edited = command_update('/search updated weather', update_id=4)
+        edited['edited_business_message'] = edited.pop('business_message')
+        await ingest(sessions, integration_id, edited, fake)
+        raise TimeoutError()
+
+    monkeypatch.setattr(commands, '_process', edit_then_timeout)
+    monkeypatch.setattr(asyncio, 'wait_for', lambda coro, timeout: coro)
+    await run_command(integration_id)
+    await run_command(integration_id)
+    async with sessions() as db:
+        final_job = await db.get(telegram_models.TelegramBusinessCommand, job.id)
+        final_run = await db.get(AIRun, run_id)
+        events = [(row.event_type, row.payload) for row in await db.scalars(
+            select(AIRunEvent).where(AIRunEvent.run_id == run_id).order_by(AIRunEvent.sequence))]
+    assert (final_job.state, final_job.error_code) == ('failed', 'COMMAND_STALE')
+    assert final_run.status == 'failed' and final_run.completed_at is not None
+    assert final_run.cost_estimate == Decimal('0.005') and final_run.token_counts == {'input': 20, 'output': 10}
+    assert events == [('ai.run.failed', {'code': 'COMMAND_STALE', 'provider_called': True})]
