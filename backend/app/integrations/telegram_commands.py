@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -210,6 +211,7 @@ async def _process(job_id: str) -> None:
         item = await db.get(TelegramIntegration, integration_id)
         provider_called = False
         parts: list[tuple[str, object]] = []
+        known_secrets: tuple[str, ...] = ()
         try:
             if not item:
                 raise service.error(409, "COMMAND_STALE", "Integration unavailable")
@@ -241,7 +243,9 @@ async def _process(job_id: str) -> None:
             parts = [("prompt", job.query), ("quoted_message", job.quote), ("chat_history", [turn.content for turn in history])]
             routing = RoutingRequest(TaskKind.UNKNOWN, privacy=PrivacyClass.PERSONAL,
                                      manual_model=item.model or None, request_budget=min(Decimal(1), remaining))
-            runtime = ai_api._service(provider, decrypt_secret(secret.encrypted_value))
+            provider_secret = decrypt_secret(secret.encrypted_value)
+            known_secrets = (provider_secret,)
+            runtime = ai_api._service(provider, provider_secret)
             conversation = AIConversation(owner_id=item.owner_id, title="TelegramBusinessCommand", deleted_at=now(), tool_scope_json={})
             db.add(conversation)
             await db.flush()
@@ -292,9 +296,9 @@ async def _process(job_id: str) -> None:
                 if current.run_id:
                     await db.execute(update(AIRun).where(AIRun.id == current.run_id, AIRun.status == "running").values(status="failed", completed_at=now()))
                     if isinstance(exc, SensitiveDataBlocked):
-                        # Name the command input that holds the data.
-                        categories, sources = diagnose_sensitive_parts(parts)
-                        exc = SensitiveDataBlocked(categories=categories or exc.categories, sources=sources or exc.sources)
+                        # Name the command input that holds the data, including configured credentials.
+                        categories, sources = diagnose_sensitive_parts(parts, known_secrets=known_secrets)
+                        exc = SensitiveDataBlocked(categories=(*categories, *exc.categories), sources=sources or exc.sources)
                     await record_run_failed(db, current.run_id, code, provider_called=provider_called, error=exc)
                 await db.commit()
                 try:
@@ -304,14 +308,30 @@ async def _process(job_id: str) -> None:
                     logger.info("Telegram command owner notice unavailable")
 
 
+async def _fail_interrupted_runs(db: AsyncSession, run_ids: Sequence[str | None]) -> None:
+    """Finalize linked command runs left running after a timeout or crash, keeping recorded charges."""
+    for run_id in run_ids:
+        if not run_id:
+            continue
+        run = await db.get(AIRun, run_id)
+        if run is None or run.status != "running":
+            continue
+        run.status = "failed"
+        run.completed_at = now()
+        called = True if (run.cost_estimate or run.token_counts) else None
+        await record_run_failed(db, run.id, "COMMAND_INTERRUPTED", provider_called=called)
+
+
 async def command_iteration(integration_id: str) -> None:
     """One durable claim, bounded work; no replay of abandoned claims."""
     async with database.SessionLocal() as db:
-        await db.execute(update(TelegramBusinessCommand).where(
+        abandoned = (await db.execute(update(TelegramBusinessCommand).where(
             TelegramBusinessCommand.integration_id == integration_id,
             TelegramBusinessCommand.state == "running",
             TelegramBusinessCommand.started_at < now() - timedelta(minutes=3),
-        ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now(), version=TelegramBusinessCommand.version + 1))
+        ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now(), version=TelegramBusinessCommand.version + 1)
+            .returning(TelegramBusinessCommand.run_id).execution_options(synchronize_session=False))).scalars().all()
+        await _fail_interrupted_runs(db, abandoned)
         item = await db.get(TelegramIntegration, integration_id)
         if not item or not item.enabled or not item.encrypted_token or not item.owner_telegram_id:
             await db.commit()
@@ -335,7 +355,9 @@ async def command_iteration(integration_id: str) -> None:
         except TimeoutError:
             # Timeout/cancellation never restarts generation or sends an answer.
             async with database.SessionLocal() as db:
-                await db.execute(update(TelegramBusinessCommand).where(
+                timed_out = (await db.execute(update(TelegramBusinessCommand).where(
                     TelegramBusinessCommand.id == job_id, TelegramBusinessCommand.state == "running",
-                ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now()))
+                ).values(state="failed", error_code="COMMAND_INTERRUPTED", finished_at=now())
+                    .returning(TelegramBusinessCommand.run_id).execution_options(synchronize_session=False))).scalars().all()
+                await _fail_interrupted_runs(db, timed_out)
                 await db.commit()

@@ -87,8 +87,10 @@ class AIExecutionService:
         # Row identifiers serve local provenance and never enter the wire payload.
         request = replace(request, messages=tuple(replace(m, source_id=None) if m.source_id else m
                                                   for m in request.messages))
-        ensure_safe_request(request)
-        floor = getattr(self.adapters[model.provider], "preferred_output_tokens", 0)
+        adapter = self.adapters[model.provider]
+        known = adapter._known_secrets() if hasattr(adapter, "_known_secrets") else ()
+        ensure_safe_request(request, known_secrets=known)
+        floor = getattr(adapter, "preferred_output_tokens", 0)
         reserve = max(request.max_tokens, min(floor, model.context_tokens // 4))
         return fit_context(replace(request, messages=apply_untrusted_boundary(request.messages),
                                    output_limit=reserve), model.context_tokens)

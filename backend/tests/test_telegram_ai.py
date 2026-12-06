@@ -99,9 +99,12 @@ async def test_context_isolation_policy_and_usage(state, monkeypatch):
     assert (await db.execute(select(AIMessage))).scalars().all() == []
     run = (await db.execute(select(AIRun))).scalar_one()
     assert run.prompt_message_id is None and run.token_counts == {"input": 10, "output": 4}
-    # Only the source binding is kept: its ID and a hash of its text, never the text itself.
+    # Only the source binding is kept: its ID, edit timestamp and a hash of its text, never the text itself.
     assert run.cost_estimate == Decimal("0.012") and run.tool_scope_json == {
-        "business_message_id": target.id, "business_text_hash": hashlib.sha256(target.text.encode()).hexdigest()}
+        "business_message_id": target.id,
+        "business_text_hash": hashlib.sha256(target.text.encode()).hexdigest(),
+        "business_edited_at": None,
+    }
     service_chat = (await db.execute(select(AIConversation))).scalar_one()
     assert service_chat.title == "TelegramBusiness" and service_chat.deleted_at is not None
     await db.rollback()

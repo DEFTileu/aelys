@@ -96,6 +96,7 @@ class _Attempt:
     """What the owner's trace may say about a draft: whether the provider saw it, and labeled inputs."""
     provider_called: bool = False
     parts: list[tuple[str, Any]] = field(default_factory=list)
+    known_secrets: tuple[str, ...] = ()
 
 
 @dataclass
@@ -155,9 +156,13 @@ async def generate_business_draft(
     conversation = AIConversation(owner_id=integration.owner_id, title="TelegramBusiness", tool_scope_json={}, deleted_at=datetime.now(UTC))
     db.add(conversation)
     await db.flush()
-    # The source binding outlives a retry's relink, so an earlier attempt's trace stays reachable.
-    binding = {"business_message_id": message.id,
-               "business_text_hash": hashlib.sha256((message.text or "").encode()).hexdigest()}
+    # The source binding outlives a retry's relink, so an earlier attempt's trace stays reachable
+    # until the source message itself is edited, deleted, or revoked.
+    binding = {
+        "business_message_id": message.id,
+        "business_text_hash": hashlib.sha256((message.text or "").encode()).hexdigest(),
+        "business_edited_at": _utc(message.edited_at).isoformat() if message.edited_at else None,
+    }
     run = AIRun(id=str(uuid4()), owner_id=integration.owner_id, conversation_id=conversation.id, prompt_message_id=None,
                 provider="unknown", model=integration.model or "auto", status="running", tool_scope_json=binding,
                 started_at=datetime.now(UTC))
@@ -174,9 +179,9 @@ async def generate_business_draft(
         else:
             code = error_code(exc, "AI_UNAVAILABLE")
         if isinstance(exc, SensitiveDataBlocked):
-            # Name the labeled Business input when it is the cause.
-            categories, sources = diagnose_sensitive_parts(attempt.parts)
-            exc = SensitiveDataBlocked(categories=categories or exc.categories, sources=sources or exc.sources)
+            # Name the labeled Business input when it is the cause, including configured credentials.
+            categories, sources = diagnose_sensitive_parts(attempt.parts, known_secrets=attempt.known_secrets)
+            exc = SensitiveDataBlocked(categories=(*categories, *exc.categories), sources=sources or exc.sources)
         run.status, run.completed_at = "failed", datetime.now(UTC)
         await record_run_failed(db, run.id, code, provider_called=attempt.provider_called, error=exc)
         raise TelegramAIError(code, run_id=run.id) from None
@@ -253,7 +258,9 @@ async def _draft(db: AsyncSession, integration: TelegramIntegration, message: Te
     request = RoutingRequest(TaskKind.UNKNOWN, required_capabilities=required, privacy=PrivacyClass.PERSONAL,
                              manual_model=integration.model or None,
                              request_budget=min(Decimal(100), remaining))
-    service = ai_api._service(provider, decrypt_secret(secret.encrypted_value))
+    provider_secret = decrypt_secret(secret.encrypted_value)
+    attempt.known_secrets = (provider_secret,)
+    service = ai_api._service(provider, provider_secret)
     attachments: dict[str, tuple[MediaContent, ...]] = {}
     if unread_media:
         # Model eligibility is checked before any download or provider call.

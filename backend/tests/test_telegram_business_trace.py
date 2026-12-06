@@ -187,7 +187,8 @@ async def test_provider_key_in_a_business_message_never_reaches_the_trace(setup,
     button, = options["reply_markup"]["inline_keyboard"][0]
     card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
     assert (card["outcome"], card["provider_called"], card["question"], card["answer"]) == ("blocked", False, None, None)
-    assert (card["error"]["sensitive_categories"], card["error"]["sensitive_sources"]) == (["known_secret"], [])
+    assert (card["error"]["sensitive_categories"], card["error"]["sensitive_sources"]) == (
+        ["known_secret"], ["incoming_message"])
     assert key not in json.dumps(card, ensure_ascii=False)
     # After a rotation no reading-time check knows the old key, so it must stay withheld by category.
     async with sessions.begin() as db:
@@ -196,7 +197,53 @@ async def test_provider_key_in_a_business_message_never_reaches_the_trace(setup,
     assert card["question"] is None and key not in json.dumps(card, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("change", ["edit", "delete"])
+async def test_provider_key_in_question_stays_withheld_when_instructions_also_trigger_block(setup, monkeypatch):
+    from app.ai.crypto import encrypt_secret
+    from app.core.models import AIProviderSecret
+
+    client, sessions, fake = setup
+    key = "synthetic-provider-secret"
+    requests = await harness(client, sessions, fake, monkeypatch, [f"мой ключ {key}"], instructions=f"Телефон {PHONE}")
+    assert requests == []
+    button, = fake.sent[-1][2]["reply_markup"]["inline_keyboard"][0]
+    card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
+    assert (card["outcome"], card["provider_called"], card["question"], card["answer"]) == ("blocked", False, None, None)
+    assert (card["error"]["sensitive_categories"], card["error"]["sensitive_sources"]) == (
+        ["known_secret", "phone"], ["incoming_message", "instructions"])
+    assert key not in json.dumps(card, ensure_ascii=False)
+    assert "555-12-34" not in json.dumps(card, ensure_ascii=False)
+    async with sessions.begin() as db:
+        (await db.scalar(select(AIProviderSecret))).encrypted_value = encrypt_secret("rotated-provider-secret")
+    card = await delivered_card(client, button["url"], token=TOKEN, user_id=OWNER)
+    assert card["question"] is None and key not in json.dumps(card, ensure_ascii=False)
+
+
+async def test_stale_business_draft_marks_run_failed_with_reason_and_preserves_usage(setup, monkeypatch):
+    client, sessions, fake = setup
+    decision = json.dumps({"action": "reply", "text": "A generated answer", "owner_note": None})
+    original = service.check_automatic_reply_current
+
+    async def stale_after_generation(db, item, msg):
+        if msg.draft_status == "generating":
+            raise service.error(409, "NEWER_MESSAGE_EXISTS", "Есть более новое входящее сообщение.")
+        await original(db, item, msg)
+
+    monkeypatch.setattr(service, "check_automatic_reply_current", stale_after_generation)
+    requests = await harness(client, sessions, fake, monkeypatch, ["hello"], decision=decision)
+    assert len(requests) == 1
+    async with sessions() as db:
+        source = (await db.scalars(select(TelegramBusinessMessage))).one()
+        run = await db.get(AIRun, source.draft_run_id)
+    assert (source.draft_status, source.draft_error_code) == ("failed", "NEWER_MESSAGE_EXISTS")
+    assert run is not None and run.status == "failed" and run.token_counts == {"input": 11, "output": 7}
+    card = await delivered_card(client, f"https://t.me/aelys_test_bot?startapp=run__{run.id}",
+                                token=TOKEN, user_id=OWNER)
+    assert (card["status"], card["outcome"], card["provider_called"], card["answer"]) == ("failed", "failed", True, None)
+    assert card["error"]["code"] == "NEWER_MESSAGE_EXISTS"
+    assert card["usage"]["input_tokens"] == 11
+
+
+@pytest.mark.parametrize("change", ["edit", "revert", "media", "delete"])
 async def test_failure_link_survives_a_manual_retry_until_the_question_changes(setup, monkeypatch, change):
     client, sessions, fake = setup
     decision = json.dumps({"action": "reply", "text": "A generated answer", "owner_note": None})
@@ -218,10 +265,20 @@ async def test_failure_link_survives_a_manual_retry_until_the_question_changes(s
     assert (card["status"], card["outcome"], card["question"], card["answer"]) == ("failed", "blocked", "hello", None)
     assert "555-12-34" not in json.dumps(card, ensure_ascii=False)
     if change == "edit":
-        update = message(20, "edited", kind="edited_business_message", message_id=source.telegram_message_id)
+        await ingest(sessions, item.id, message(20, "edited", kind="edited_business_message",
+                                                message_id=source.telegram_message_id), fake)
+    elif change == "revert":
+        await ingest(sessions, item.id, message(20, "edited", kind="edited_business_message",
+                                                message_id=source.telegram_message_id), fake)
+        await ingest(sessions, item.id, message(21, "hello", kind="edited_business_message",
+                                                message_id=source.telegram_message_id), fake)
+    elif change == "media":
+        media_edit = message(20, "hello", kind="edited_business_message", message_id=source.telegram_message_id)
+        media_edit["edited_business_message"]["caption"] = media_edit["edited_business_message"].pop("text")
+        media_edit["edited_business_message"]["photo"] = [{"file_id": "new-photo", "file_unique_id": "p2", "width": 10, "height": 10}]
+        await ingest(sessions, item.id, media_edit, fake)
     else:
-        update = {"update_id": 20, "deleted_business_messages": {
+        await ingest(sessions, item.id, {"update_id": 20, "deleted_business_messages": {
             "business_connection_id": "business-1", "chat": {"id": CUSTOMER, "type": "private"},
-            "message_ids": [source.telegram_message_id]}}
-    await ingest(sessions, item.id, update, fake)
+            "message_ids": [source.telegram_message_id]}}, fake)
     await delivered_card(client, first["url"], token=TOKEN, user_id=OWNER, status=404)

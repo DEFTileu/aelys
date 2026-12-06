@@ -222,11 +222,11 @@ class _BaseAdapter:
     def _headers(self) -> dict[str, str]:
         return {"content-type": "application/json", "authorization": f"Bearer {self._secrets._resolve_for_provider_call(self._ref)}"}
 
+    def _known_secrets(self) -> tuple[str, ...]:
+        return (self._secrets._resolve_for_provider_call(self._ref),)
+
     def _check_payload(self, payload: Mapping[str, Any]) -> None:
-        ensure_safe_payload(
-            payload,
-            known_secrets=(self._secrets._resolve_for_provider_call(self._ref),),
-        )
+        ensure_safe_payload(payload, known_secrets=self._known_secrets())
 
     async def _post(self, path: str, payload: Mapping[str, Any], *, media: bool = False) -> HttpResponse:
         self._check_payload(payload)

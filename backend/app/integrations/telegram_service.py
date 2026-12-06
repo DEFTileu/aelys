@@ -585,13 +585,16 @@ async def generate_draft(db: AsyncSession, item: TelegramIntegration, message: T
         raise error(409, exc.code, notice(exc.code)) from None
     except HTTPException as exc:
         # Stale automatic decisions still incurred provider usage: keep that audit
-        # while making the claimed generation terminal/retryable only by the owner.
+        # while making both the run and claimed generation terminal/failed.
         detail: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
+        code = detail.get("code", "VERSION_CONFLICT")
+        if draft is not None:
+            await discard_business_draft(db, draft, code)
         await db.execute(update(TelegramBusinessMessage).where(
             TelegramBusinessMessage.id == message.id, TelegramBusinessMessage.version == claimed_version,
             TelegramBusinessMessage.draft_status == "generating",
         ).values(draft_status="failed", draft_run_id=draft.run_id if draft else None,
-                 draft_error_code=detail.get("code", "VERSION_CONFLICT"), version=TelegramBusinessMessage.version + 1))
+                 draft_error_code=code, version=TelegramBusinessMessage.version + 1))
         await db.commit()
         raise
     await db.refresh(message)

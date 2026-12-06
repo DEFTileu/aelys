@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from app.core.models import AIConversation, AIMessage, AIRun
+from app.domains.recurrence import utc
 from sqlalchemy import Select, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -128,16 +129,20 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
 
 
 async def _earlier_business_attempt(db: AsyncSession, inbound: Select, run: AIRun) -> DeliveredAnswer | None:
-    """A retry relinks the source. An earlier attempt still opens while its question is unchanged."""
+    """A retry relinks the source. An earlier attempt still opens while the source has not been edited."""
     message_id, text_hash = run.tool_scope_json.get("business_message_id"), run.tool_scope_json.get("business_text_hash")
-    if not isinstance(message_id, str) or not isinstance(text_hash, str):
+    if (not isinstance(message_id, str) or not isinstance(text_hash, str)
+            or "business_edited_at" not in run.tool_scope_json):
         return None
     found = (await db.execute(inbound.where(TelegramBusinessMessage.id == message_id))).one_or_none()
     if not found or found[1].rights.get("can_reply") is not True:
         return None
     message = found[0]
-    # An edited question no longer matches, and a later send never shows under an earlier generated draft.
-    if (hashlib.sha256((message.text or "").encode()).hexdigest() != text_hash
+    edited_at = utc(message.edited_at).isoformat() if message.edited_at else None
+    # Any Telegram edit (including reverting text or replacing media) advances edited_at;
+    # a later send never shows under an earlier generated draft.
+    if (edited_at != run.tool_scope_json.get("business_edited_at")
+            or hashlib.sha256((message.text or "").encode()).hexdigest() != text_hash
             or (run.status == "completed" and message.draft_status == "sent")):
         return None
     return DeliveredAnswer(message.text, None, message.sent_at, chat_title=message.chat_title or None)

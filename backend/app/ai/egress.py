@@ -167,8 +167,8 @@ def ensure_safe_payload(value: Any, *, known_secrets: tuple[str, ...] = ()) -> N
         raise SensitiveDataBlocked(categories=categories)
 
 
-def ensure_safe_request(request: ProviderRequest) -> None:
-    categories = classify_sensitive_payload(asdict(request))
+def ensure_safe_request(request: ProviderRequest, *, known_secrets: tuple[str, ...] = ()) -> None:
+    categories = classify_sensitive_payload(asdict(request), known_secrets=known_secrets)
     if not categories:
         return
     prompt = max((index for index, message in enumerate(request.messages) if message.role == "user"), default=None)
@@ -177,4 +177,5 @@ def ensure_safe_request(request: ProviderRequest) -> None:
         source = ("system_context" if message.role == "system" else "tool_output" if message.role == "tool"
                   else "prompt" if index == prompt else "conversation_history")
         parts += [(source, message.content), ("tool_arguments", [asdict(call) for call in message.tool_calls])]
-    raise SensitiveDataBlocked(categories=categories, sources=diagnose_sensitive_parts(parts)[1])
+    raise SensitiveDataBlocked(categories=categories,
+                               sources=diagnose_sensitive_parts(parts, known_secrets=known_secrets)[1])
