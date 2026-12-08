@@ -1,11 +1,244 @@
 import json
 import logging
+from email import policy
+from email.parser import BytesParser
 
 import httpx
 import pytest
 from app.integrations.telegram_transport import TelegramClient, TelegramError
 
 TOKEN = "12345:secret_token"
+
+
+async def test_send_photo_payload():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 42}})
+
+    entities = [
+        {"type": "bold", "offset": 1, "length": 2},
+        {"type": "text_link", "offset": 3, "length": 1, "url": "https://example.com"},
+    ]
+    async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+        assert await client.send_photo(
+            -100123, "photo_ID-1", caption="A😀B", caption_entities=entities,
+            reply_to_message_id=99, message_thread_id=22,
+        ) == {"message_id": 42}
+        await client.send_photo(2**52, "b")
+        await client.send_photo(1, "c", caption="😀" * 512)
+
+    request = requests[0]
+    assert (request.method, request.url.host, request.url.path) == (
+        "POST", "api.telegram.org", f"/bot{TOKEN}/sendPhoto",
+    )
+    assert json.loads(request.content) == {
+        "chat_id": -100123, "photo": "photo_ID-1", "caption": "A😀B", "caption_entities": entities,
+        "reply_parameters": {"message_id": 99}, "message_thread_id": 22,
+    }
+    assert json.loads(requests[1].content) == {"chat_id": 2**52, "photo": "b"}
+    assert json.loads(requests[2].content)["caption"] == "😀" * 512
+
+
+@pytest.mark.parametrize("photo", [
+    "http://example.com/a", "https://example.com/a", "attach://a", "a b", "a\n",
+    "a/b", "a\\b", "", "a" * 513, "фото", None,
+])
+async def test_send_photo_requires_telegram_file_id(photo):
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda request: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError, match="Telegram file ID"):
+            await client.send_photo(1, photo)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("chat_id", True), ("chat_id", 0), ("chat_id", -(2**52 + 1)), ("chat_id", "1"),
+    ("reply_to_message_id", True), ("reply_to_message_id", -1), ("reply_to_message_id", 2**52 + 1),
+    ("message_thread_id", True), ("message_thread_id", 0), ("message_thread_id", 2**52 + 1),
+    ("caption", ""), ("caption", 1), ("caption", "😀" * 513), ("caption", "\ud800"),
+    ("caption_entities", [{"type": "bold", "offset": 0, "length": 1}]),
+])
+@pytest.mark.parametrize("method", ["send_photo", "send_photo_bytes"])
+async def test_send_photo_rejects_invalid_ids_and_caption(field, value, method):
+    photo = {"photo": "file_id"} if method == "send_photo" else {"data": b"photo", "mime_type": "image/png"}
+    payload = {"chat_id": 1, **photo, field: value}
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda request: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError):
+            await getattr(client, method)(**payload)
+
+
+@pytest.mark.parametrize("entity", [
+    None, {}, {"type": 1, "offset": 0, "length": 1},
+    {"type": "bold", "offset": True, "length": 1},
+    {"type": "bold", "offset": 0, "length": True},
+    {"type": "bold", "offset": -1, "length": 1},
+    {"type": "bold", "offset": 0, "length": 0},
+    {"type": "bold", "offset": 0, "length": 5},
+    {"type": "bold", "offset": 0, "length": 2},
+    {"type": "bold", "offset": 2, "length": 1},
+])
+@pytest.mark.parametrize("method", ["send_photo", "send_photo_bytes"])
+async def test_send_photo_requires_valid_utf16_entity_boundaries(entity, method):
+    photo = {"photo": "file_id"} if method == "send_photo" else {"data": b"photo", "mime_type": "image/png"}
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda request: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError, match="invalid caption entity"):
+            await getattr(client, method)(1, **photo, caption="A😀B", caption_entities=[entity])
+
+
+@pytest.mark.parametrize(("status", "code"), [(302, 302), (400, 400)])
+async def test_send_photo_sanitizes_errors_and_sends_once(status, code, caplog):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(
+            status,
+            headers={"Location": "https://example.com/redirect"},
+            json={"ok": False, "description": f"private-photo {request.url}"},
+        )
+
+    with caplog.at_level(logging.DEBUG):
+        async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+            with pytest.raises(TelegramError) as error:
+                await client.send_photo(1, "private-photo")
+    assert error.value.code == code
+    assert len(seen) == 1
+    assert TOKEN not in str(error.value) + caplog.text
+    assert "private-photo" not in str(error.value) + caplog.text
+
+
+@pytest.mark.parametrize(("mime_type", "extension", "data"), [
+    ("image/jpeg", "jpg", b"\xff"),
+    ("image/png", "png", b"x" * (4 * 1024 * 1024)),
+    ("image/gif", "gif", b"GIF89a"),
+    ("image/webp", "webp", b"RIFF"),
+])
+async def test_send_photo_bytes_multipart(mime_type, extension, data):
+    requests = []
+    entities = [{"type": "bold", "offset": 1, "length": 2}]
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 42}})
+
+    async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+        assert await client.send_photo_bytes(
+            -100123, data, mime_type, caption="A😀B", caption_entities=entities,
+            reply_to_message_id=99, message_thread_id=22,
+        ) == {"message_id": 42}
+        await client.send_photo_bytes(1, data, mime_type)
+
+    for request in requests:
+        assert request.method == "POST"
+        assert str(request.url) == f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
+        assert request.extensions["timeout"]["read"] == 30.0
+    message = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {requests[0].headers['content-type']}\r\n\r\n".encode() + requests[0].content
+    )
+    parts = {part.get_param("name", header="content-disposition"): part for part in message.iter_parts()}
+    photo = parts.pop("photo")
+    assert (photo.get_filename(), photo.get_content_type(), photo.get_payload(decode=True)) == (
+        f"photo.{extension}", mime_type, data,
+    )
+    fields = {name: part.get_payload(decode=True).decode() for name, part in parts.items()}
+    assert fields.pop("chat_id") == "-100123"
+    assert fields.pop("caption") == "A😀B"
+    assert fields.pop("message_thread_id") == "22"
+    assert {name: json.loads(value) for name, value in fields.items()} == {
+        "reply_parameters": {"message_id": 99}, "caption_entities": entities,
+    }
+    for optional in ("caption", "caption_entities", "message_thread_id", "reply_parameters"):
+        assert f'name="{optional}"'.encode() not in requests[1].content
+
+
+@pytest.mark.parametrize(("data", "mime_type"), [
+    (b"", "image/png"),
+    (b"x" * (4 * 1024 * 1024 + 1), "image/png"),
+    (bytearray(b"x"), "image/png"),
+    ("x", "image/png"),
+    (b"x", "image/svg+xml"),
+    (b"x", "image/png\r\nContent-Type: text/html"),
+    (b"x", []),
+])
+async def test_send_photo_bytes_rejects_invalid_data_and_mime(data, mime_type):
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda request: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError):
+            await client.send_photo_bytes(1, data, mime_type)
+
+
+@pytest.mark.parametrize("failure", [302, 429, "network_error", "timeout", "invalid_response"])
+async def test_send_photo_bytes_sanitizes_errors_without_retry(failure, caplog):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if failure == "network_error":
+            raise httpx.ConnectError(str(request.url), request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout(str(request.url), request=request)
+        if failure == "invalid_response":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(
+            failure, headers={"Location": "https://example.com/redirect"},
+            json={"ok": False, "description": str(request.url), "parameters": {"retry_after": 3}},
+        )
+
+    with caplog.at_level(logging.DEBUG):
+        async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+            with pytest.raises(TelegramError) as error:
+                await client.send_photo_bytes(1, b"photo", "image/png")
+    assert error.value.code == failure
+    assert error.value.retry_after == (3 if failure == 429 else None)
+    assert len(seen) == 1
+    assert TOKEN not in str(error.value) + caplog.text
+
+
+@pytest.mark.parametrize("result", [True, False, 1, None, {}])
+async def test_delete_message_requires_boolean_result(result):
+    def handler(request):
+        assert request.url.path.endswith("/deleteMessage")
+        assert json.loads(request.content) == {"chat_id": -100123, "message_id": 2**52}
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+        if type(result) is bool:
+            assert await client.delete_message(-100123, 2**52) is result
+        else:
+            with pytest.raises(TelegramError, match="invalid_response"):
+                await client.delete_message(-100123, 2**52)
+
+
+@pytest.mark.parametrize("invalid_id", [0, True, "1", 2**52 + 1])
+async def test_delete_message_and_chat_action_validate_ids(invalid_id):
+    async with TelegramClient(TOKEN, httpx.MockTransport(lambda request: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError, match="chat_id"):
+            await client.delete_message(invalid_id, 1)
+        with pytest.raises(ValueError, match="message_id"):
+            await client.delete_message(1, invalid_id)
+        with pytest.raises(ValueError, match="chat_id"):
+            await client.send_chat_action(invalid_id)
+        with pytest.raises(ValueError, match="message_thread_id"):
+            await client.send_chat_action(1, message_thread_id=invalid_id)
+
+
+async def test_send_chat_action_accepts_topic_and_positional_action():
+    bodies = []
+
+    def handler(request):
+        assert request.url.path.endswith("/sendChatAction")
+        assert request.extensions["timeout"]["read"] == 5.0
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    async with TelegramClient(TOKEN, httpx.MockTransport(handler)) as client:
+        await client.send_chat_action(-100123, "upload_photo", message_thread_id=22)
+        await client.send_chat_action(-100123, "typing")
+        await client.send_chat_action(-100123)
+    assert bodies == [
+        {"chat_id": -100123, "action": "upload_photo", "message_thread_id": 22},
+        {"chat_id": -100123, "action": "typing"},
+        {"chat_id": -100123, "action": "typing"},
+    ]
 
 
 @pytest.mark.asyncio

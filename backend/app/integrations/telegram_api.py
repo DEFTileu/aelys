@@ -2,6 +2,7 @@
 import hmac
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -42,6 +43,7 @@ class SettingsIn(BaseModel):
     quiet_end: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     digest_time: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     reply_delay_seconds: int | None = Field(default=None, ge=0, le=900)
+    serper_api_key: SecretStr | None = Field(default=None, max_length=256)
 
     @field_validator("timezone")
     @classmethod
@@ -80,6 +82,7 @@ class StatusOut(BaseModel):
     status_text: str | None
     status_until: datetime | None
     configured: bool
+    serper_configured: bool = False
     id: str | None
     version: int | None
     bot_username: str | None
@@ -198,7 +201,15 @@ async def binding(principal=Depends(current_principal), db: AsyncSession = Depen
 async def settings(body: SettingsIn, principal=Depends(current_principal), db: AsyncSession = Depends(get_db)):
     item = await service.get_integration(db, principal[0].id)
     values = body.model_dump(exclude_unset=True, exclude={"version"})
-    # Null is supported for nullable provider/model/digest fields only.
+    if "serper_api_key" in values:
+        raw = values.pop("serper_api_key")
+        cleaned = raw.get_secret_value().strip() if raw is not None else ""
+        if cleaned and (
+            not 8 <= len(cleaned) <= 256
+            or any(char.isspace() or unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in cleaned)
+        ):
+            raise service.error(422, "VALIDATION_ERROR", "Некорректный ключ Serper.")
+        values["encrypted_serper_api_key"] = encrypt_secret(cleaned) if cleaned else None
     if any(values.get(key) is None for key in ("enabled", "auto_reply", "instructions", "timezone", "reply_delay_seconds", "deadline_reminders") if key in values):
         raise service.error(422, "VALIDATION_ERROR", "Настройка не может быть пустой.")
     quiet_start = values.get('quiet_start', item.quiet_start)
@@ -206,13 +217,14 @@ async def settings(body: SettingsIn, principal=Depends(current_principal), db: A
     if bool(quiet_start) != bool(quiet_end) or (quiet_start and quiet_start == quiet_end):
         raise service.error(422, "VALIDATION_ERROR", "Set both quiet-hour boundaries with different times, or clear both.")
     provider_id = values.get("provider_id", item.provider_id)
+    touches_reply = bool({"enabled", "auto_reply", "provider_id", "model", "instructions"} & set(values))
     assistant_enabled = values.get("auto_reply", item.auto_reply) and values.get("enabled", item.enabled)
-    if provider_id and ("provider_id" in values or assistant_enabled):
+    if touches_reply and provider_id and ("provider_id" in values or assistant_enabled):
         provider = await db.get(AIProvider, provider_id)
         secret = (await db.execute(select(AIProviderSecret).where(AIProviderSecret.provider_id == provider_id, AIProviderSecret.owner_id == item.owner_id))).scalar_one_or_none()
         if not provider or provider.owner_id != item.owner_id or provider.deleted_at or not provider.enabled or provider.kind not in {"claude", "openrouter"} or not secret:
             raise service.error(409, "PROVIDER_REQUIRED", "Настройте активного AI-провайдера с ключом.")
-    if assistant_enabled:
+    if touches_reply and assistant_enabled:
         if not provider_id:
             raise service.error(409, "PROVIDER_REQUIRED", "Для автоответов выберите настроенного AI-провайдера.")
         if not item.owner_telegram_id or not item.business_capable:
@@ -232,12 +244,20 @@ async def settings(body: SettingsIn, principal=Depends(current_principal), db: A
 
 @router.post("/disconnect")
 async def disconnect(principal=Depends(current_principal), db: AsyncSession = Depends(get_db)):
+    from .telegram_task_suggestions import lock_integration
+
     item = await service.get_integration(db, principal[0].id, configured=False)
-    item.enabled = False; item.auto_reply = False; item.encrypted_token = None
-    item.status_text = None; item.status_until = None; item.digest_time = None
-    item.pending_digest_on = None; item.pending_digest_at = None
-    item.owner_telegram_id = None; item.binding_code_hash = None; item.binding_expires_at = None
-    item.lease_owner = None; item.lease_expires_at = None; item.version += 1
+    locked = await lock_integration(db, item.id)
+    if locked is not None:
+        item = locked
+    # Unconditionally clear credentials in SQL so a concurrent save cannot survive disconnect.
+    await db.execute(update(TelegramIntegration).where(TelegramIntegration.id == item.id).values(
+        enabled=False, auto_reply=False, encrypted_token=None, encrypted_serper_api_key=None,
+        status_text=None, status_until=None, digest_time=None,
+        pending_digest_on=None, pending_digest_at=None,
+        owner_telegram_id=None, binding_code_hash=None, binding_expires_at=None,
+        lease_owner=None, lease_expires_at=None, version=TelegramIntegration.version + 1,
+    ))
     await service.purge_integration(db, item)
     await db.commit()
     return {"disconnected": True}

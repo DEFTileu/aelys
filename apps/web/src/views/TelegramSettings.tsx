@@ -15,6 +15,7 @@ export function TelegramSettings() {
   const [providers, setProviders] = useState<readonly AIProvider[]>([])
   const [messages, setMessages] = useState<readonly TelegramBusinessMessage[]>([])
   const [token, setToken] = useState('')
+  const [serperKey, setSerperKey] = useState('')
   const [binding, setBinding] = useState<{ url: string; expires_at: string } | null>(null)
   const [instructions, setInstructions] = useState('')
   const [provider, setProvider] = useState('')
@@ -47,7 +48,10 @@ export function TelegramSettings() {
       try {
         const client = getSharedApiClient()
         const [next, items] = await Promise.all([client.telegramStatus(), client.telegramMessages()])
-        if (active) { setStatus(next); setMessages(items) }
+        if (active) {
+          setStatus((prev) => (prev && prev.id === next.id && prev.version != null && next.version != null && next.version < prev.version ? prev : next))
+          setMessages(items)
+        }
       } catch (error) { if (active) setNotice(errorNotice(error)) }
     }
     const timer = window.setInterval(() => { void refresh() }, 10_000)
@@ -59,10 +63,13 @@ export function TelegramSettings() {
     setBusy(true); setNotice('')
     try { await work() } catch (error) { setNotice(errorNotice(error)) } finally { setBusy(false) }
   }
-  const update = async (patch: Omit<TelegramSettingsPatch, 'version'>) => {
+  const update = async (patch: Omit<TelegramSettingsPatch, 'version'>, { preserveDrafts = false } = {}) => {
     if (status?.version == null) return
-    applyStatus(await getSharedApiClient().updateTelegramSettings({ version: status.version, ...patch }))
+    const next = await getSharedApiClient().updateTelegramSettings({ version: status.version, ...patch })
+    if (preserveDrafts) { setStatus(next) } else { applyStatus(next) }
   }
+  const trimmedSerperKey = serperKey.trim()
+  const serperKeyValid = trimmedSerperKey.length >= 8 && trimmedSerperKey.length <= 256 && !/[\s\p{Cc}\p{Cf}\p{Cs}]/u.test(trimmedSerperKey)
   const connect = (event: FormEvent) => {
     event.preventDefault()
     void action(async () => { const next = await getSharedApiClient().connectTelegram({ bot_token: token }); setToken(''); setBinding(null); applyStatus(next) })
@@ -134,6 +141,22 @@ export function TelegramSettings() {
             {status.connections.length === 0 ? <p>No connections yet.</p> : status.connections.map((connection) => <p key={connection.id}>ID {connection.telegram_user_id} · {connection.enabled ? 'active' : 'disabled'} · {connection.can_reply ? 'replies allowed' : 'replies blocked'}</p>)}
             {status.last_error_code && <p>The check failed. Refresh the connection status.</p>}</details>
           {connectForm}
+        </Card>
+      </Group>
+
+      <Group title="Web photo search (Serper)">
+        <Card>
+          <div className="st-pad st-hint">{status.serper_configured
+            ? 'Serper API key is saved. Group bots search Google Images with free Wikimedia and Openverse fallback.'
+            : <>Optional. Without a key, group bots use free Wikimedia and Openverse photo search. You can get a free key at <a href="https://serper.dev" target="_blank" rel="noreferrer">serper.dev</a>.</>}</div>
+          {/* Write-only: the saved key never returns, so the input clears after every save. */}
+          <form className="st-form" onSubmit={event => { event.preventDefault(); if (!serperKeyValid) return; void action(async () => { await update({ serper_api_key: trimmedSerperKey }, { preserveDrafts: true }); setSerperKey('') }) }}>
+            <label className="st-field-label">Serper API key<input className="st-input st-input--mono" type="password" autoComplete="off" maxLength={256} placeholder={status.serper_configured ? 'Enter a new key to replace' : 'Paste Serper API key'} value={serperKey} onChange={event => setSerperKey(event.target.value)} /></label>
+            <div className="st-actions">
+              <button className="st-btn st-btn--primary" type="submit" disabled={busy || status.version == null || !serperKeyValid}>Save key</button>
+              {status.serper_configured && <button className="st-btn" type="button" disabled={busy || status.version == null} onClick={() => void action(async () => { await update({ serper_api_key: null }, { preserveDrafts: true }); setSerperKey('') })}>Remove key</button>}
+            </div>
+          </form>
         </Card>
       </Group>
 

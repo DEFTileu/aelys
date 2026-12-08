@@ -10731,6 +10731,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -17211,6 +17212,20 @@
               }
             ],
             "title": "Reply Delay Seconds"
+          },
+          "serper_api_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "format": "password",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Serper Api Key"
           }
         },
         "additionalProperties": false,
@@ -17722,6 +17737,11 @@
           "configured": {
             "type": "boolean",
             "title": "Configured"
+          },
+          "serper_configured": {
+            "type": "boolean",
+            "title": "Serper Configured",
+            "default": false
           },
           "id": {
             "anyOf": [

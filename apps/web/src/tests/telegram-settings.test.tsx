@@ -16,6 +16,28 @@ async function click(host: HTMLElement, text: string) { await act(async () => [.
 async function input(element: HTMLInputElement | HTMLTextAreaElement, value: string) { await act(async () => { const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(element, value); element.dispatchEvent(new Event('input', { bubbles: true })) }) }
 
 describe('Telegram settings', () => {
+  it('saves a write-only Serper key and clears the input', async () => {
+    client.updateTelegramSettings.mockResolvedValue({ ...status, version: 4, serper_configured: true })
+    const host = await mount()
+    expect(host.textContent).toContain('Without a key, group bots use free Wikimedia and Openverse photo search')
+    expect(host.querySelector<HTMLAnchorElement>('a[href="https://serper.dev"]')).not.toBeNull()
+    const key = [...host.querySelectorAll('input')].find(item => item.closest('label')?.textContent?.includes('Serper API key'))!
+    expect(key.type).toBe('password')
+    await input(key, '  serper-test-key  ')
+    await click(host, 'Save key')
+    expect(client.updateTelegramSettings).toHaveBeenCalledWith({ version: 3, serper_api_key: 'serper-test-key' })
+    expect(key.value).toBe('')
+    expect(host.textContent).toContain('Serper API key is saved')
+  })
+  it('removes a configured Serper key', async () => {
+    client.telegramStatus.mockResolvedValue({ ...status, serper_configured: true })
+    client.updateTelegramSettings.mockResolvedValue({ ...status, version: 4, serper_configured: false })
+    const host = await mount()
+    expect(host.textContent).toContain('Serper API key is saved. Group bots search Google Images')
+    await click(host, 'Remove key')
+    expect(client.updateTelegramSettings).toHaveBeenCalledWith({ version: 3, serper_api_key: null })
+    expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Remove key')).toBe(false)
+  })
   it('saves timezone, optional digest and delay and reloads persisted settings', async () => {
     const next = { ...status, version: 4, timezone: 'Asia/Almaty', digest_time: '20:00', reply_delay_seconds: 120, status_text: 'Busy', status_until: '2026-11-02T13:00:00Z' }
     client.updateTelegramSettings.mockResolvedValue(next)
@@ -96,6 +118,22 @@ describe('Telegram settings', () => {
     client.telegramStatus.mockResolvedValue({ ...status, configured: false, version: null })
     const fresh = await mount()
     expect([...fresh.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent?.includes('How to connect'))!.open).toBe(false)
+  })
+  it('rejects whitespace inside Serper key and preserves unsaved instruction drafts on key save', async () => {
+    const host = await mount()
+    const instructionsField = host.querySelector<HTMLTextAreaElement>('#telegram-instructions')!
+    await input(instructionsField, 'Unsaved draft instructions')
+    const keyInput = [...host.querySelectorAll<HTMLInputElement>('input[type=password]')].find(item => item.closest('label')?.textContent?.includes('Serper API key'))!
+    const saveButton = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === 'Save key')!
+    await input(keyInput, '1234 5678')
+    expect(saveButton.disabled).toBe(true)
+    client.updateTelegramSettings.mockResolvedValue({ ...status, version: 4, serper_configured: true })
+    await input(keyInput, 'serper-valid-key-123')
+    expect(saveButton.disabled).toBe(false)
+    await click(host, 'Save key')
+    expect(client.updateTelegramSettings).toHaveBeenCalledWith({ version: 3, serper_api_key: 'serper-valid-key-123' })
+    expect(keyInput.value).toBe('')
+    expect(instructionsField.value).toBe('Unsaved draft instructions')
   })
 })
 

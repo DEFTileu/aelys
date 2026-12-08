@@ -1,6 +1,7 @@
 """Minimal Telegram Bot API transport. Credentials never enter application logs."""
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
@@ -9,6 +10,16 @@ from types import TracebackType
 from typing import Any, Self
 
 import httpx
+
+FILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,512}", re.ASCII)
+PHOTO_MAX_CAPTION_UTF16 = 1024
+_PHOTO_MAX_BYTES = 4 * 1024 * 1024
+_PHOTO_FILENAMES = {
+    "image/jpeg": "photo.jpg",
+    "image/png": "photo.png",
+    "image/gif": "photo.gif",
+    "image/webp": "photo.webp",
+}
 
 _ALLOWED_UPDATES = (
     "message",
@@ -21,6 +32,80 @@ _ALLOWED_UPDATES = (
     "deleted_business_messages",
     "callback_query",
 )
+
+
+def utf16_len(text: str) -> int:
+    return len(text) + sum(ord(ch) > 0xFFFF for ch in text)
+
+
+def _photo_caption_entities(
+    caption: str, entities: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    boundaries = {0}
+    position = 0
+    for ch in caption:
+        position += 1 + (ord(ch) > 0xFFFF)
+        boundaries.add(position)
+    result = []
+    for entity in entities:
+        fields = entity if isinstance(entity, Mapping) else {}
+        kind, offset, length = fields.get("type"), fields.get("offset"), fields.get("length")
+        if (
+            not isinstance(kind, str) or not kind
+            or type(offset) is not int or offset not in boundaries
+            or type(length) is not int or length <= 0 or offset + length not in boundaries
+        ):
+            raise ValueError("invalid caption entity")
+        result.append(dict(entity))
+    return result
+
+
+def _validate_chat_id(chat_id: int) -> None:
+    if type(chat_id) is not int or chat_id == 0 or abs(chat_id) > 2**52:
+        raise ValueError("chat_id must be a bounded integer")
+
+
+def _validate_message_id(name: str, value: int) -> None:
+    if type(value) is not int or not 0 < value <= 2**52:
+        raise ValueError(f"{name} must be a bounded positive integer")
+
+
+def _photo_fields(
+    chat_id: int,
+    caption: str | None,
+    caption_entities: Sequence[Mapping[str, object]],
+    reply_to_message_id: int | None,
+    message_thread_id: int | None,
+) -> dict[str, Any]:
+    for name, value in (
+        ("reply_to_message_id", reply_to_message_id), ("message_thread_id", message_thread_id),
+    ):
+        if value is not None:
+            _validate_message_id(name, value)
+
+    fields: dict[str, Any] = {"chat_id": chat_id}
+    if caption is None:
+        if caption_entities:
+            raise ValueError("caption_entities require a caption")
+    else:
+        if not isinstance(caption, str) or not 1 <= utf16_len(caption) <= PHOTO_MAX_CAPTION_UTF16:
+            raise ValueError("caption must contain 1 to 1024 UTF-16 code units")
+        try:
+            caption.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("caption must be valid Unicode") from None
+        fields["caption"] = caption
+        if caption_entities:
+            fields["caption_entities"] = _photo_caption_entities(caption, caption_entities)
+    if reply_to_message_id is not None:
+        fields["reply_parameters"] = {"message_id": reply_to_message_id}
+    if message_thread_id is not None:
+        fields["message_thread_id"] = message_thread_id
+    return fields
+
+
+def _request_extensions(read_timeout: float) -> dict[str, Any]:
+    return {"timeout": {"connect": 10.0, "read": read_timeout, "write": 10.0, "pool": 10.0}}
 
 
 class _TelegramLogFilter(logging.Filter):
@@ -117,14 +202,17 @@ class TelegramClient:
         await self._transport.aclose()
 
     async def _request(self, method: str, payload: dict[str, Any], *, read_timeout: float = 30.0) -> Any:
-        # Going directly through the transport avoids HTTPX's INFO request log,
-        # which otherwise includes the bot token in the URL. It also never follows redirects.
         request = httpx.Request(
             "POST",
             f"https://api.telegram.org/bot{self._token}/{method}",
             json=payload,
-            extensions={"timeout": {"connect": 10.0, "read": read_timeout, "write": 10.0, "pool": 10.0}},
+            extensions=_request_extensions(read_timeout),
         )
+        return await self._send_request(request, read_timeout=read_timeout)
+
+    async def _send_request(self, request: httpx.Request, *, read_timeout: float) -> Any:
+        # Going directly through the transport avoids HTTPX's INFO request log,
+        # which otherwise includes the bot token in the URL. It also never follows redirects.
         try:
             async with asyncio.timeout(read_timeout + 30.0):
                 response = await self._transport.handle_async_request(request)
@@ -276,6 +364,64 @@ class TelegramClient:
             payload["reply_markup"] = _inline_keyboard(reply_markup)
         return await self._object("sendMessage", payload)
 
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo: str,
+        *,
+        caption: str | None = None,
+        caption_entities: Sequence[Mapping[str, object]] = (),
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
+        _validate_chat_id(chat_id)
+        if not isinstance(photo, str) or FILE_ID_RE.fullmatch(photo) is None:
+            raise ValueError("photo must be a Telegram file ID")
+        payload = _photo_fields(chat_id, caption, caption_entities, reply_to_message_id, message_thread_id)
+        payload["photo"] = photo
+        return await self._object("sendPhoto", payload)
+
+    async def send_photo_bytes(
+        self,
+        chat_id: int,
+        data: bytes,
+        mime_type: str,
+        *,
+        caption: str | None = None,
+        caption_entities: Sequence[Mapping[str, object]] = (),
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
+        _validate_chat_id(chat_id)
+        if not isinstance(data, bytes) or not 1 <= len(data) <= _PHOTO_MAX_BYTES:
+            raise ValueError("photo must contain 1 byte to 4 MiB")
+        if not isinstance(mime_type, str) or mime_type not in _PHOTO_FILENAMES:
+            raise ValueError("unsupported photo MIME type")
+        fields = _photo_fields(chat_id, caption, caption_entities, reply_to_message_id, message_thread_id)
+        form = {
+            name: json.dumps(value) if name in {"caption_entities", "reply_parameters"} else str(value)
+            for name, value in fields.items()
+        }
+        request = httpx.Request(
+            "POST",
+            f"https://api.telegram.org/bot{self._token}/sendPhoto",
+            data=form,
+            files={"photo": (_PHOTO_FILENAMES[mime_type], data, mime_type)},
+            extensions=_request_extensions(30.0),
+        )
+        result = await self._send_request(request, read_timeout=30.0)
+        if not isinstance(result, dict):
+            raise TelegramError("invalid_response")
+        return result
+
+    async def delete_message(self, chat_id: int, message_id: int) -> bool:
+        _validate_chat_id(chat_id)
+        _validate_message_id("message_id", message_id)
+        result = await self._request("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        if type(result) is not bool:
+            raise TelegramError("invalid_response")
+        return result
+
     async def answer_callback_query(self, query_id: str, text: str | None = None) -> bool:
         if not isinstance(query_id, str) or not 1 <= len(query_id.encode("utf-8")) <= 256:
             raise ValueError("query_id must contain 1 to 256 UTF-8 bytes")
@@ -388,5 +534,12 @@ class TelegramClient:
             raise ValueError("draft needs a non-zero id and 1 to 4096 characters")
         await self._request("sendMessageDraft", {"chat_id": chat_id, "draft_id": draft_id, "text": text}, read_timeout=5.0)
 
-    async def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
-        await self._request("sendChatAction", {"chat_id": chat_id, "action": action}, read_timeout=5.0)
+    async def send_chat_action(
+        self, chat_id: int, action: str = "typing", *, message_thread_id: int | None = None,
+    ) -> None:
+        _validate_chat_id(chat_id)
+        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
+        if message_thread_id is not None:
+            _validate_message_id("message_thread_id", message_thread_id)
+            payload["message_thread_id"] = message_thread_id
+        await self._request("sendChatAction", payload, read_timeout=5.0)

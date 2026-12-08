@@ -67,6 +67,9 @@ EVENT_TYPES = ("ai.run.started", "ai.run.completed", "ai.run.failed", "ai.tool.r
 # A tuple compares by equality, so a malformed dict or list outcome never raises on lookup.
 COMPLETED_OUTCOMES = ("reply", "no_reply", "handoff", "completed")
 Outcome = Literal["reply", "no_reply", "handoff", "completed", "failed", "blocked", "cancelled", "running", "unknown"]
+# Fixed labels only: raw group search words and sender names never reach the card.
+GROUP_FILTER_LABELS = {"query": "по словам", "sender": "по отправителю", "has_photo": "только фото",
+                       "before_message_id": "продолжение"}
 
 
 class _TraceRoute(APIRoute):
@@ -304,10 +307,16 @@ def _project_step(steps: dict[str, TraceStep], event: AIRunEvent) -> None:
             step.status = "failed" if "error" in result else "completed"
             if tool == "web_search" and step.status == "completed":
                 step.sources = _sources(result.get("sources"))
-            elif tool == HISTORY_TOOL and step.status == "completed":
+            elif tool in {HISTORY_TOOL, "read_group_history"} and step.status == "completed":
                 count = result.get("count")
                 if type(count) is int and 0 <= count <= MAX_HISTORY_MESSAGES:
                     step.label = f"{step.label} · сообщений: {count}"
+                scanned = result.get("scanned")
+                if tool == "read_group_history" and type(scanned) is int and 0 <= scanned <= 10_000:
+                    step.label = f"{step.label} · просмотрено: {scanned}"
+                filters = result.get("filters")
+                if tool == "read_group_history" and isinstance(filters, list):
+                    step.query = ", ".join(label for key, label in GROUP_FILTER_LABELS.items() if key in filters) or None
 
 
 def _trace_error(payload: dict[str, Any]) -> TraceError:

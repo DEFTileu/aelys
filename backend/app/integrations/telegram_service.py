@@ -87,7 +87,7 @@ async def status(db: AsyncSession, owner_id: str) -> dict[str, Any]:
     item = (await db.execute(select(TelegramIntegration).where(TelegramIntegration.owner_id == owner_id))).scalar_one_or_none()
     if item is None:
         return {
-            "configured": False, "id": None, "version": None, "bot_username": None,
+            "configured": False, "serper_configured": False, "id": None, "version": None, "bot_username": None,
             "bot_name": None, "business_capable": False, "enabled": False,
             "auto_reply": False, "owner_telegram_id": None, "provider_id": None,
             "model": None, "instructions": "", "last_polled_at": None,
@@ -103,6 +103,7 @@ async def status(db: AsyncSession, owner_id: str) -> dict[str, Any]:
         "status_text": item.status_text if item.status_until and utc(item.status_until) > now() else None,
         "status_until": utc(item.status_until) if item.status_until and utc(item.status_until) > now() else None,
         "configured": bool(item.encrypted_token), "id": item.id, "version": item.version,
+        "serper_configured": bool(item.encrypted_serper_api_key),
         "bot_username": item.bot_username if item.encrypted_token else None,
         "bot_name": item.bot_name if item.encrypted_token else None,
         "business_capable": item.business_capable, "enabled": item.enabled,
@@ -461,9 +462,11 @@ async def poll_once(integration_id: str, *, timeout: int = 20) -> int | None:
                     await db.commit(); processed += 1
                     callback = payload.get('callback_query')
                     if isinstance(callback, dict):
+                        from .telegram_group import handle_group_callback
                         from .telegram_task_controls import handle_task_callback
                         from .telegram_turn_progress import handle_turn_callback
-                        if not await handle_turn_callback(db, item, callback, client):
+                        if (not await handle_turn_callback(db, item, callback, client)
+                                and not await handle_group_callback(db, item, callback, client)):
                             await handle_task_callback(db, item, callback, client)
                     if response_text and item.owner_telegram_id:
                         # Shortcut: confirmations are at-most-once. A failed send never

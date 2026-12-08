@@ -72,8 +72,9 @@ async def delivered_origin(db: AsyncSession, item: TelegramIntegration, run: AIR
         if not row:
             return None
         # A failed run's fallback notice is never an answer to its question.
+        asked = row[0].body or ("[фото]" if row[0].media_kind == "photo" else "")
         reply = row[1].body if row[1] and run.status == "completed" else None
-        return DeliveredAnswer(row[0].body, reply, row[0].sent_at)
+        return DeliveredAnswer(asked, reply, row[0].sent_at)
 
     source = TelegramBusinessMessage
     connection = TelegramBusinessConnection

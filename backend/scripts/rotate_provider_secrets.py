@@ -46,17 +46,20 @@ async def rotate() -> int:
         # Raw SQL bypasses EncryptedText, which would try the configured new key
         # while the database still contains ciphertext encrypted with the old key.
         integrations = (await db.execute(text(
-            "SELECT id, encrypted_token, instructions, status_text, owner_name FROM telegram_integrations"
+            "SELECT id, encrypted_token, encrypted_serper_api_key, instructions, status_text, owner_name "
+            "FROM telegram_integrations"
         ))).mappings().all()
         for integration in integrations:
+            serper_key = integration["encrypted_serper_api_key"]
             await db.execute(text(
-                "UPDATE telegram_integrations SET encrypted_token = :token, "
+                "UPDATE telegram_integrations SET encrypted_token = :token, encrypted_serper_api_key = :serper_key, "
                 "instructions = :instructions, status_text = :status_text, "
                 "owner_name = :owner_name WHERE id = :id"
             ), {
                 "id": integration["id"],
                 "token": (encrypt_secret(decrypt_secret(integration["encrypted_token"], old_key), new_key)
                           if integration["encrypted_token"] is not None else None),
+                "serper_key": encrypt_secret(decrypt_secret(serper_key, old_key), new_key) if serper_key is not None else None,
                 "instructions": encrypt_secret(decrypt_secret(integration["instructions"], old_key), new_key),
                 "status_text": (encrypt_secret(decrypt_secret(integration["status_text"], old_key), new_key)
                                 if integration["status_text"] is not None else None),
@@ -108,8 +111,28 @@ async def rotate() -> int:
             await db.execute(text("UPDATE owner_memory_facts SET text=:body WHERE id=:id"), {
                 'id': fact['id'], 'body': encrypt_secret(decrypt_secret(fact['text'], old_key), new_key),
             })
+        group_messages = (await db.execute(text(
+            "SELECT group_id, message_id, sender_name, body, media_metadata FROM telegram_group_messages "
+            "ORDER BY group_id, message_id"
+        ))).mappings().all()
+        for message in group_messages:
+            media = message["media_metadata"]
+            await db.execute(text(
+                "UPDATE telegram_group_messages SET sender_name = :sender_name, "
+                "body = :body, media_metadata = :media "
+                "WHERE group_id = :group_id AND message_id = :message_id"
+            ), {
+                "group_id": message["group_id"],
+                "message_id": message["message_id"],
+                "sender_name": encrypt_secret(decrypt_secret(message["sender_name"], old_key), new_key),
+                "body": encrypt_secret(decrypt_secret(message["body"], old_key), new_key),
+                "media": encrypt_secret(decrypt_secret(media, old_key), new_key) if media is not None else None,
+            })
         await db.commit()
-    return len(calendar_credentials) + len(calendar_states) + len(calendar_sync) + len(facts) + len(jobs) + len(rows) + len(gmail) + len(oauth) + len(integrations) + len(messages) + len(commands)
+    return sum(map(len, (
+        calendar_credentials, calendar_states, calendar_sync, facts, jobs, rows, gmail, oauth,
+        integrations, messages, commands, group_messages,
+    )))
 
 
 if __name__ == "__main__":

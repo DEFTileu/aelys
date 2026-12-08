@@ -56,6 +56,9 @@ def test_text_only_guest_and_group_describe_actual_sources():
     assert 'No tools are available' in guest and 'web_search' not in guest
     assert 'Only the supplied topic messages' in group and 'read_group_history' not in group
     assert 'read_group_history' in _group_prompt('UTC', tools=True)
+    assert 'web_search' not in _group_prompt('UTC', tools=True) and 'inspect_group_photo' not in _group_prompt('UTC', tools=True)
+    full = _group_prompt('UTC', tools=True, search=True, images=True)
+    assert 'web_search' in full and 'inspect_group_photo' in full and 'send_group_photo' in full
 
 
 def test_current_turn_evidence_distinguishes_pending_from_completed():

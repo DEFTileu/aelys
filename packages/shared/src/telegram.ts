@@ -11,12 +11,16 @@ export interface TelegramStatus {
   readonly provider_id: string | null; readonly model: string | null; readonly instructions: string;
   readonly last_polled_at: string | null; readonly last_error_code: string | null;
   readonly connections: readonly TelegramBusinessConnection[];
+  /** Whether a write-only Serper key is saved; the key itself never reaches the client. */
+  readonly serper_configured?: boolean;
 }
 export interface TelegramSettingsPatch {
   readonly timezone?: string; readonly digest_time?: string | null; readonly reply_delay_seconds?: number;
   readonly deadline_reminders?: boolean; readonly quiet_start?: string | null; readonly quiet_end?: string | null;
   readonly version: number; readonly auto_reply?: boolean; readonly enabled?: boolean; readonly instructions?: string;
   readonly provider_id?: string | null; readonly model?: string | null;
+  /** Write-only: a new key replaces the saved one, null clears it. */
+  readonly serper_api_key?: string | null;
 }
 export interface TelegramBusinessMessage {
   readonly id: string; readonly version: number; readonly business_connection_id: string; readonly chat_id: number;

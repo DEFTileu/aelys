@@ -126,6 +126,8 @@ async def validation_error(request: Request, exc: RequestValidationError):
         return JSONResponse(status_code=422, content={"detail": {"code": "VALIDATION_ERROR", "message": "Invalid request"}})
     if request.url.path == "/api/v1/integrations/telegram/connect":
         return JSONResponse(status_code=422, content={"detail": {"code": "VALIDATION_ERROR", "message": "Некорректный токен Telegram."}})
+    if request.url.path == "/api/v1/integrations/telegram/settings":
+        return JSONResponse(status_code=422, content={"detail": {"code": "VALIDATION_ERROR", "message": "Некорректные настройки Telegram."}})
     return await request_validation_exception_handler(request, exc)
 
 @app.exception_handler(ValueError)

@@ -156,6 +156,53 @@ async def test_connect_secret_and_webhook_conflict(setup):
         assert stored != TOKEN and decrypt_secret(stored) == TOKEN
 
 
+async def test_serper_settings_are_write_only_and_disconnect_clears_the_key(setup):
+    client, sessions, _ = setup
+    key = "synthetic-serper-value"
+    assert (await client.get(PREFIX + "/status")).json()["serper_configured"] is False
+    item = await connect(client)
+    assert item["serper_configured"] is False
+
+    async def patch(version, **values):
+        response = await client.patch(PREFIX + "/settings", json={"version": version, **values})
+        assert key not in response.text
+        assert response.status_code == 200, response.text
+        assert "serper_api_key" not in response.json()
+        return response.json()
+
+    for empty in ("", None):
+        item = await patch(item["version"], serper_api_key=f"  {key}  ")
+        assert item["serper_configured"] is True
+        response = await client.get(PREFIX + "/status")
+        assert key not in response.text and "serper_api_key" not in response.json()
+        assert response.json()["serper_configured"] is True
+        async with sessions() as session:
+            ciphertext = (await session.get(TelegramIntegration, item["id"])).encrypted_serper_api_key
+            assert ciphertext != key and decrypt_secret(ciphertext) == key
+        item = await patch(item["version"], serper_api_key=empty)
+        assert item["serper_configured"] is False
+
+    item = await patch(item["version"], serper_api_key=key)
+    item = await patch(item["version"], instructions="keep the configured key")
+    assert item["serper_configured"] is True
+    assert (await client.post(PREFIX + "/disconnect")).json() == {"disconnected": True}
+    assert (await client.get(PREFIX + "/status")).json()["serper_configured"] is False
+    async with sessions() as session:
+        assert (await session.get(TelegramIntegration, item["id"])).encrypted_serper_api_key is None
+
+
+@pytest.mark.parametrize("key", ["too small", "synthetic\u0000serper", "short", "x" * 257, {"sensitive": "opaque"}])
+async def test_invalid_serper_key_is_rejected_without_echoing_input(setup, key):
+    client, _, _ = setup
+    item = await connect(client)
+    response = await client.patch(PREFIX + "/settings", json={"version": item["version"], "serper_api_key": key})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "VALIDATION_ERROR"
+    assert "input" not in response.text and str(key) not in response.text
+    status = (await client.get(PREFIX + "/status")).json()
+    assert status["serper_configured"] is False and status["version"] == item["version"]
+
+
 @pytest.mark.asyncio
 async def test_binding_one_use_expiry_and_private_identity(setup):
     client, sessions, fake = setup

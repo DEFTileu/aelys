@@ -49,6 +49,83 @@ def test_fresh_database_has_one_head_and_no_schema_drift(tmp_path: Path) -> None
         engine.dispose()
 
 
+def test_telegram_group_media_round_trip_preserves_existing_message(tmp_path: Path) -> None:
+    from app.ai.crypto import encrypt_secret
+    from app.core.models import AIConversation, User
+    from app.integrations.telegram_models import TelegramGroup, TelegramIntegration
+
+    previous = "0070_telegram_trace_origin"
+    revision = "0071_telegram_group_media"
+    table = "telegram_group_messages"
+    added = {"media_kind", "media_metadata", "content_revision", "sender_telegram_id", "prompt_message_id"}
+    database = tmp_path / "telegram.db"
+    alembic(database, "upgrade", previous)
+    engine = sa.create_engine(f"sqlite:///{database}")
+    try:
+        legacy_body = encrypt_secret("retained message")
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            # Revision 0001 bootstraps some tables from live metadata. Recreate
+            # the pre-0071 integration schema found on deployed databases.
+            integration_columns = sa.inspect(connection).get_columns("telegram_integrations")
+            if any(column["name"] == "encrypted_serper_api_key" for column in integration_columns):
+                connection.exec_driver_sql("ALTER TABLE telegram_integrations DROP COLUMN encrypted_serper_api_key")
+            connection.execute(User.__table__.insert().values(id="owner"))
+            connection.execute(AIConversation.__table__.insert().values(id="conversation", owner_id="owner"))
+            connection.execute(TelegramIntegration.__table__.insert().values(
+                id="integration", owner_id="owner", bot_id=123, bot_username="bot",
+                bot_name="Bot", business_capable=False,
+            ))
+            connection.execute(TelegramGroup.__table__.insert().values(
+                id="group", integration_id="integration", chat_id=-100123, conversation_id="conversation",
+            ))
+            connection.execute(
+                sa.text(
+                    "INSERT INTO telegram_group_messages"
+                    " (group_id, message_id, thread_id, sender_name, body, sent_at, reply_state)"
+                    " VALUES ('group', 42, 10, :sender, :body, :sent_at, 'queued')"
+                ),
+                {"sender": encrypt_secret("retained sender"), "body": legacy_body, "sent_at": "2026-12-05 00:00:00"},
+            )
+            original = connection.execute(sa.text(
+                "SELECT group_id, message_id, thread_id, sender_name, body, sent_at, reply_state"
+                " FROM telegram_group_messages"
+            )).one()
+
+        for _ in range(2):
+            alembic(database, "upgrade", revision)
+            assert added <= columns(engine, table)
+            assert "encrypted_serper_api_key" in columns(engine, "telegram_integrations")
+            with engine.begin() as connection:
+                assert connection.execute(sa.text(
+                    "SELECT encrypted_serper_api_key FROM telegram_integrations WHERE id = 'integration'"
+                )).one() == (None,)
+                connection.execute(sa.text(
+                    "UPDATE telegram_integrations SET encrypted_serper_api_key = :key WHERE id = 'integration'"
+                ), {"key": encrypt_secret("migration test value")})
+                assert connection.execute(sa.text(
+                    "SELECT media_kind, media_metadata, content_revision, sender_telegram_id, prompt_message_id"
+                    " FROM telegram_group_messages"
+                )).one() == (None, None, 1, None, None)
+                connection.execute(sa.text(
+                    "UPDATE telegram_group_messages SET media_kind = 'photo', media_metadata = :metadata,"
+                    " content_revision = 2, sender_telegram_id = 1099511627776, prompt_message_id = 1099511627777"
+                ), {"metadata": encrypt_secret("metadata")})
+            alembic(database, "downgrade", previous)
+            assert not added & columns(engine, table)
+            assert "encrypted_serper_api_key" not in columns(engine, "telegram_integrations")
+            with engine.connect() as connection:
+                assert connection.execute(sa.text(
+                    "SELECT group_id, message_id, thread_id, sender_name, body, sent_at, reply_state"
+                    " FROM telegram_group_messages"
+                )).one() == original
+                assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        alembic(database, "upgrade", "head")
+        alembic(database, "check")
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("branch", [PERSONAL, DESKTOP])
 def test_upgrade_from_each_branch_preserves_existing_data(tmp_path: Path, branch: str) -> None:
     database = tmp_path / "branch.db"

@@ -262,7 +262,9 @@
 
   function stepLabel(step) {
     return text(step.label, 300) || ({ web_search: 'Поиск в интернете',
-      read_chat_history: 'Чтение истории чата' })[step.kind] || 'Шаг ответа';
+      read_chat_history: 'Чтение истории чата', read_group_history: 'Чтение истории группы',
+      inspect_group_photo: 'Просмотр фото группы', send_group_photo: 'Фото для ответа',
+      find_web_photo: 'Поиск фото в интернете', send_web_photo: 'Фото из интернета' })[step.kind] || 'Шаг ответа';
   }
 
   function closeDetails() {
@@ -359,7 +361,8 @@
       button.type = 'button';
       button.setAttribute('aria-haspopup', 'dialog');
       button.setAttribute('aria-controls', 'step-dialog');
-      const icon = element('span', step.kind === 'web_search' ? '⌕' : step.kind === 'read_chat_history' ? '☰' : '•', 'step-icon');
+      const icon = element('span', ({ web_search: '⌕', read_chat_history: '☰', read_group_history: '☰',
+        inspect_group_photo: '▣', send_group_photo: '▣', find_web_photo: '⌕', send_web_photo: '▣' })[step.kind] || '•', 'step-icon');
       icon.setAttribute('aria-hidden', 'true');
       const copy = element('span', undefined, 'step-copy');
       copy.append(element('span', stepLabel(step), 'step-label'));
