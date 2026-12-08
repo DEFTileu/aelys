@@ -9,6 +9,11 @@ Preserve other agents' working-tree changes. Keep full Claude/Codex sessions and
 credentials local to the Mac runtime. Never bypass policy, sandbox, provenance,
 or fail-closed vendor-execution gates.
 
+When code in this repository is implemented and verified (tests, lint, typecheck,
+and review), merge and push it to `origin/main` by default instead of leaving
+finished work on an unmerged branch (unless the user explicitly asks to hold on
+a branch/PR). Never force-push `main`.
+
 ## macOS apps
 
 Keep exactly two Aelys apps on this Mac: the production app at

@@ -80,12 +80,18 @@ build artifacts. Keep lockfiles required for reproducible builds. Commit
 generated files only when they are an intentional source or distribution
 artifact, such as the checked-in OpenAPI specification.
 
-## Pull requests
+## Landing on `main` and pull requests
 
-Use the repository pull request template. A pull request must state the problem,
-the resulting behavior, implementation decisions, validation commands, risks,
-and breaking changes. Do not invent issue identifiers. Do not push, merge, or
-publish releases without explicit authorization.
+Once a task is implemented, validated (tests, lint, type checks, and review when
+applicable), and cleanly committed without unrelated changes, integrate onto
+fresh `origin/main` and push to `origin/main` by default so production does not
+run stale code. Only hold changes on a feature branch or wait on a pull request
+when the user explicitly requests review first or when validation is incomplete.
+Never force-push `main` or publish releases without explicit authorization.
+
+When opening a pull request, use the repository pull request template and state
+the problem, resulting behavior, implementation decisions, validation commands,
+risks, and breaking changes. Do not invent issue identifiers.
 
 ## End-of-task report
 

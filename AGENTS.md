@@ -79,3 +79,5 @@ Follow [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md) for Conventional Commits,
 atomic commits, explicit staging, validation before commits, multi-agent Git
 coordination, repository hygiene, and pull request standards. Do not stage or
 commit unrelated agent work, and do not bypass hooks or security checks.
+
+- **Ship verified work to `main`:** Once changes are implemented, verified (tests, lint, typecheck, and independent review when applicable), and cleanly committed, merge (fast-forward or rebase onto fresh `origin/main`) and push to `origin/main` by default instead of leaving finished work stranded on a side branch. Only keep work on a branch without pushing to `main` when the user explicitly asks for a branch/PR review first, or when verification is incomplete. Never force-push `main`.
